@@ -92,6 +92,8 @@ def execute(run):
                 power.stress(run, module == "03")
             run.parallel("复核测后状态", lambda h: snapshot(run, h, "post"))
             if module == "04":
+                if run.site.get("burnin_post_verify"):
+                    burnin_verify(run)
                 run.parallel("收集 NVDebug", lambda h: debug(run, h))
         else:
             extras.execute(run, module)
@@ -215,6 +217,39 @@ done
 exit 77
 ''', str(run.dcgm / "nvvs" / f"{prefix}.log"), f"{prefix}.log"),
             lambda p: ck.collected("x" if p.stat().st_size else ""), binary=True, optional=True)
+
+
+def burnin_verify(run):
+    """Optional post-burnin functional recovery check (quick GEMM check + NCCL allreduce)."""
+    g_cnt = run.gpus_per_tray
+    run.parallel("烤机后 GEMM 正确性复验", lambda h: run.cmd(
+        h, "post_burnin_gemm_check.log",
+        bash('[[ -x "$1/microbenchmarks/gemm_tests.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
+             run.hpc, *mpi(run, "microbenchmarks/gemm_tests.sh",
+                           ["--params", "--type=fp64emu2 --mode=check --iter=16"], ranks=g_cnt)),
+        lambda t: ck.verdict(
+            not re.search(r"\b(failed|incorrect|mismatch)\b", t, re.I) and bool(t.strip()),
+            "烤机后 fp64emu2 正确性复验通过"),
+        600, optional=True, allow_skip=True))
+    nccl_args = mpi(run, "microbenchmarks/nccl_tests.sh",
+                    ["--op", "allreduce", "--test-params", "-b 8M -e 1G -f 2 -g 1 -c 1"],
+                    run.total_gpus, with_gpu_affinity=False)
+    def post_nccl_check(t):
+        cleaned = "\n".join(s for s in t.splitlines()
+                            if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
+        if re.search(r"#wrong\s*=\s*[1-9]|out of bounds values\s*:\s*[1-9]|NCCL WARN|FAILED", cleaned, re.I):
+            return "FAIL", "烤机后 NCCL 校验失败"
+        rows = ck.nccl_table(cleaned)
+        if not rows or any(r["oop_wrong"] != 0 or (r["ip_wrong"] not in (None, 0)) for r in rows):
+            return "FAIL", "烤机后 NCCL #wrong 非零或数据缺失"
+        peak = max(max(r["oop_busbw"], r["ip_busbw"]) for r in rows)
+        run.metric("05_power_burnin", HEAD, f"{run.total_gpus}GPU_post_nccl",
+                   "post_burnin_allreduce_peak_busbw", round(peak, 2), "GB/s")
+        return "PASS", f"烤机后 {run.total_gpus} 卡 NCCL AllReduce #wrong=0，峰值 {peak:.1f} GB/s"
+    run.cmd(HEAD, f"post_burnin_nccl_{run.total_gpus}_allreduce.log",
+            bash('[[ -x "$1/microbenchmarks/nccl_tests.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
+                 run.hpc, *nccl_args),
+            post_nccl_check, 600, optional=True, allow_skip=True)
 
 
 def debug(run, h):
@@ -359,6 +394,7 @@ exit "$rc"
         blocks = t.split("===== GPU ")[1:]
         if len(blocks) != g_cnt:
             return "INCOMPLETE", "缺少逐卡摘要"
+        steady_drop_gpus = []
         for g, block in enumerate(blocks):
             info = block.partition("\n")[2].strip()
             if mode == "check":
@@ -370,7 +406,34 @@ exit "$rc"
                     return "INCOMPLETE", "未识别平均算力"
                 val = ck.number(found[1], True)
                 values[f"{h}/GPU{g}"] = val
-                run.metric("06_gpu_compute", h, f"GPU{g}", "fp64emu2_mean", val, "GFLOP/s")
+                med_m = re.search(r"\bmedian\s*=\s*("+ck.NUM+r")", info, re.I)
+                min_m = re.search(r"\bmin\s*=\s*("+ck.NUM+r")", info, re.I)
+                max_m = re.search(r"\bmax\s*=\s*("+ck.NUM+r")", info, re.I)
+                # Count instantaneous drop CSV rows after "perf drops below ...:"; ignore cold iter 0.
+                drop_rows = []
+                if "perf drops below" in info.lower():
+                    after_hdr = re.split(r"perf drops below[^\n]*\n", info, maxsplit=1, flags=re.I)[-1]
+                    for line in after_hdr.splitlines():
+                        s = line.strip()
+                        if not s or s.startswith("--"):
+                            break
+                        cols = [c.strip() for c in s.split(",")]
+                        if len(cols) >= 4 and cols[3].isdigit():
+                            drop_rows.append(int(cols[3]))
+                steady_drops = [it for it in drop_rows if it > 0]
+                if len(steady_drops) >= 3:
+                    steady_drop_gpus.append(f"GPU{g}({len(steady_drops)}次)")
+                note_parts = []
+                if med_m:
+                    note_parts.append(f"median={med_m[1]}")
+                if min_m and max_m:
+                    note_parts.append(f"min={min_m[1]} max={max_m[1]}")
+                if drop_rows:
+                    note_parts.append(f"drops={len(drop_rows)}(steady={len(steady_drops)})")
+                run.metric("06_gpu_compute", h, f"GPU{g}", "fp64emu2_mean", val, "GFLOP/s",
+                           note=" ".join(note_parts))
+        if steady_drop_gpus:
+            return "FAIL", f"GEMM 稳态掉速 {', '.join(steady_drop_gpus)}"
         return "PASS", f"{g_cnt} 卡 GEMM 结果见摘要"
     run.cmd(h, file+"_summary.log", bash('''
 cd "$1"
@@ -537,7 +600,8 @@ done
 
     run.log("整柜 HPL-MxP")
     def hpl(t):
-        cleaned = "\n".join(s for s in t.splitlines()
+        plain = ck.strip_ansi(t)
+        cleaned = "\n".join(s for s in plain.splitlines()
                             if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
         if re.search(r"\bFAILED\b|residual.*fail", cleaned, re.I):
             return "FAIL", "残差校验失败"

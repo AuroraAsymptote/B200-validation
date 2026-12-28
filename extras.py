@@ -442,6 +442,34 @@ def network(run):
                 run.cmd(h, f"{kind}_{i}_{'server' if server else 'client'}.log", args, score, 90,
                         allow_skip=True)
             run.parallel(f"{kind} 网络 {i} 方向 {direction}", pair)
+        if kind == "rdma":
+            def lat_pair(h, i=i, rail=rail, ips=ips):
+                idx = run.hosts.index(h)
+                peer = idx ^ 1
+                if peer >= len(run.hosts) or run.hosts[peer] not in run.online:
+                    return
+                server = idx % 2 == 0
+                port = str(18615 + i)
+                args = ["ib_write_lat", "-d", rail["device"], "-i", str(rail.get("port", 1)),
+                        "-p", port, "-s", "8", "-n", "2000", "-F"]
+                if "use_cuda" in rail:
+                    args.extend([f"--use_cuda={rail['use_cuda']}"])
+                    if rail.get("use_cuda_dmabuf"):
+                        args.append("--use_cuda_dmabuf")
+                if "gid_index" in rail:
+                    args.extend(["-x", str(rail["gid_index"])])
+                if not server:
+                    args.append(ips[peer])
+                    time.sleep(2)
+                def score_lat(t):
+                    st = ck.parse_ib_lat(t)
+                    run.metric("08_external_network", h, f"rdma_{i}_{'rx' if server else 'tx'}",
+                               "rdma_8b_avg_lat_us", round(st["avg_us"], 3), "us",
+                               note=f"min={st['min_us']} p99={st['p99_us']} max={st['max_us']}")
+                    return "PASS", f"8B avg={st['avg_us']:.2f}μs P99={st['p99_us']:.2f}μs"
+                run.cmd(h, f"rdma_{i}_lat_{'server' if server else 'client'}.log", args, score_lat,
+                        60, optional=True, allow_skip=True)
+            run.parallel(f"rdma 网络 {i} 8B 延迟", lat_pair)
     run.parallel("采集测后网卡误码与掉链计数", lambda h: _ib_port_counters(run, h, "post"))
 
 

@@ -18,11 +18,11 @@
 ├── 01_run_gpu.sh             # GPU 体检(DCGM L1/L4)、fp64emu2、BF16/FP8/FP4 3轮中位数、HBM、C2C、72卡 HPL-MxP
 ├── 02_run_comm_nvlink.sh     # 4卡 P2P、72卡全对 mnnvbandwidth、NCCL(1G-16G)、NVSHMEM、NVLoom 5套件
 ├── 03_run_power.sh           # 单托盘 targeted_power + 整柜同步峰值 mnubergemm + 1Hz dmon/CPU温度/BMC/PDU/CDU
-├── 04_run_burnin_12h.sh      # 12h/24h 整柜综合长稳烤机 + 掉卡/ECC/AER/NVLink误码差分 + NVDebug 归档
+├── 04_run_burnin_12h.sh      # 12h/24h 整柜综合长稳烤机 + 掉卡/ECC/AER/NVLink误码差分 + 烤机后复验 + NVDebug 归档
 ├── 05_run_cpu.sh             # 分 Socket 单核 FP64 FMA、全核 stress-ng matrixprod、EDAC/RAS 监控
 ├── 06_run_memory.sh          # 整机及分 Socket 本地/跨路 STREAM Triad、stress-ng 65% VM 校验、EDAC UE
 ├── 07_run_storage.sh         # 逐盘容量、PCIe Gen5 x4 协商速率、SMART、fio 1M QD32 顺序读 & 4K QD64 随机读（数据盘可选写校验）
-├── 08_run_network.sh         # 逐口协商速率、测前/测后 FEC/掉链计数、CX-8 GPUDirect RDMA & BF3 TCP 双向压测
+├── 08_run_network.sh         # 逐口协商速率、测前/测后 FEC/掉链计数、CX-8 GPUDirect RDMA 吞吐/8B延迟 & BF3 TCP 双向压测
 ├── 09_run_recovery.sh        # 授权重启后核对 boot_id 变化、72卡 UUID 一致性、Fabric/IMEX 恢复
 ├── common.sh                 # 环境变量入口（HOSTS_FILE / SSH_USER / HPC_BENCH_DIR / LOG_BASE 等）
 ├── acceptance.py             # 主控并发调度、超时/中断保护、结构化指标导出与整柜打包
@@ -134,7 +134,7 @@ bash ./09_run_recovery.sh
 - `05_power_burnin`（供电与长稳）：单卡/整柜功率、GPU/HBM/CPU 最高温度、掉卡数、PCIe AER、外部 PDU/CDU 遥测
 - `06_gpu_compute`（GPU 算力）：逐卡 `fp64emu2`、BF16/FP8/FP4 三轮中位数 TFLOP/s、HBM GB/s & TB/s、0.95 慢卡核查
 - `07_collective_nccl`（集合通信）：`AllReduce / AllGather / ReduceScatter / AlltoAll` 在 `1G / 2G / 4G / 8G / 16G` 的 `oop_busbw`、`ip_busbw`、`time_us` 与 `#wrong`
-- `08_external_network`（外部网络）：CX-8 GPUDirect RDMA 与 BF3 TCP 正反向吞吐、协商速率、FEC 与掉链增量
+- `08_external_network`（外部网络）：CX-8 GPUDirect RDMA（吞吐及 8B 延迟）与 BF3 TCP 正反向吞吐、协商速率、FEC 与掉链增量
 - `09_cpu_memory`（CPU 与内存）：分 Socket 单核 FP64 FMA Gop/s、本地/跨路 STREAM Triad GB/s、`stress-ng`、EDAC UE 增量
 - `10_storage`（存储）：逐盘十进制 TB、PCIe Gen5×4 协商速率/通道、SMART 异常标记、顺序读(1M QD32)与随机读(4K QD64)
 

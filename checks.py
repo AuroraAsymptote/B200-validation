@@ -12,6 +12,29 @@ LINKS = {(i, j) for i in GPUS for j in range(18)}
 NUM = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
 
+def strip_ansi(text):
+    return re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text)
+
+
+def parse_ib_lat(text):
+    """Parse perftest ib_write_lat 8-byte latency row (t_avg and 99% percentile in usec)."""
+    m = re.search(
+        r"(?m)^\s*8\s+\d+\s+(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM
+        + r")\s+(" + NUM + r")\s+(" + NUM + r")",
+        text,
+    )
+    if not m:
+        raise ValueError("未识别 ib_write_lat 8B 延迟结果")
+    return {
+        "min_us": number(m[1], True),
+        "max_us": number(m[2], True),
+        "typical_us": number(m[3], True),
+        "avg_us": number(m[4], True),
+        "stdev_us": number(m[5]),
+        "p99_us": number(m[6], True),
+    }
+
+
 def number(value, positive=False):
     val = float(value)
     if not math.isfinite(val) or (positive and val <= 0):
@@ -504,10 +527,11 @@ def bandwidth(text, names, size, minimum=None, median_ratio=None):
     return "PASS", " | ".join(results)
 
 
-def dmon(path, seconds, site, power, gpus_per_tray=4):
+def _dmon_scan(path, gpus_per_tray=4):
     # Streaming aggregation keeps a 24-hour run bounded in memory.
     expected_gpus = set(range(gpus_per_tray))
-    samples = {g: [0, 0, 0, 0, 0, 0, 0] for g in expected_gpus}
+    # [samples, max_hbm_c, max_gpu_c, busy_samples, sum_busy_w, sum_busy_mhz, peak_w, throttle_events, first_thr_mask]
+    samples = {g: [0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0, 0] for g in expected_gpus}
     gaps = 0
     with path.open(encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -522,9 +546,11 @@ def dmon(path, seconds, site, power, gpus_per_tray=4):
                 continue
             hbm, temp, watts, util, clock = map(number, parts[2:7])
             mask = int(parts[7], 16 if parts[7].startswith("0x") else 10)
-            if mask & 0xE8:
-                return "FAIL", f"GPU {gpu} 热降频、硬件降频或功率制动 mask={mask:#x}"
             row = samples[gpu]
+            if mask & 0xE8:
+                row[7] += 1
+                if not row[8]:
+                    row[8] = mask
             row[0] += 1
             row[1] = max(row[1], hbm)
             row[2] = max(row[2], temp)
@@ -533,9 +559,36 @@ def dmon(path, seconds, site, power, gpus_per_tray=4):
                 row[4] += watts
                 row[5] += clock
             row[6] = max(row[6], watts)
+    return samples, gaps
+
+
+def dmon_stats(path, gpus_per_tray=4):
+    """Return per-GPU summary telemetry dict from a dcgmi dmon log."""
+    samples, gaps = _dmon_scan(path, gpus_per_tray=gpus_per_tray)
+    out = {}
+    for gpu, (n, hbm, temp, busy, total, clocks, peak, thr, _) in samples.items():
+        out[gpu] = {
+            "samples": n,
+            "busy_samples": busy,
+            "power_avg_w": round(total / max(busy, 1), 2),
+            "power_peak_w": round(peak, 2),
+            "temp_gpu_max_c": round(temp, 1),
+            "temp_hbm_max_c": round(hbm, 1),
+            "sm_clock_avg_mhz": round(clocks / max(busy, 1), 1),
+            "throttle_events": thr,
+            "gaps": gaps,
+        }
+    return out
+
+
+def dmon(path, seconds, site, power, gpus_per_tray=4):
+    samples, gaps = _dmon_scan(path, gpus_per_tray=gpus_per_tray)
+    for gpu, row in samples.items():
+        if row[7] > 0:
+            return "FAIL", f"GPU {gpu} 热降频、硬件降频或功率制动 mask={row[8]:#x}（{row[7]} 次）"
     info = []
     states = []
-    for gpu, (n, hbm, temp, busy, total, clocks, peak) in samples.items():
+    for gpu, (n, hbm, temp, busy, total, clocks, peak, _, _) in samples.items():
         mean = total/max(busy, 1)
         info.append(f"GPU{gpu} 样本{n} 高负载{busy} 平均/峰值{mean:.1f}/{peak:.1f}W "
                     f"核心/HBM最高{temp:g}/{hbm:g}℃ SM均值{clocks/max(busy,1):.0f}MHz")
