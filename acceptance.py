@@ -1,0 +1,306 @@
+"""GB300 NVL72 head-node runner. Requires Python 3.10+, Bash and OpenSSH."""
+import argparse
+import csv
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess as sp
+import sys
+from urllib.parse import urlsplit
+import tarfile
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+
+import checks as ck
+import modules
+
+HEAD = "mut_headnode"
+MODULES = ("00_env", "01_gpu", "02_comm_nvlink", "03_power", "04_burnin_12h",
+           "05_cpu", "06_memory", "07_storage", "08_network", "09_recovery")
+DEFAULTS = {
+    "burnin_min_seconds": 43200, "power_min_seconds": 600, "gpu_min_w": 1300,
+    "gpu_limit_w": 1400, "sut_gbs": 800, "mut_gbs": 650, "spread_percent": 3,
+    "hpl_n": 884736, "hpl_nb": 2048, "hpl_type": "FP16", "loom_seconds": 600,
+    "pair_debug": False, "nccl_extra": [], "stress_seconds": 300,
+    "stream_bin": "stream", "fio_dir": "", "network": [], "meters": [],
+    "switches": [], "cutlass_bin": "cutlass_profiler", "kernels": {},
+    "minima": {}, "ca_file": "", "baseline": ""
+}
+
+
+def stamp():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def load_site(path):
+    site = DEFAULTS.copy()
+    if not path.exists() and path != Path(__file__).resolve().with_name("site.json"):
+        raise ValueError(f"指定配置文件不存在 {path}")
+    if path.exists():
+        overrides = json.loads(path.read_text(encoding="utf-8-sig"))
+        for key, value in overrides.items():
+            if key not in site or type(value) is not type(site[key]):
+                raise ValueError(f"配置项未知或类型不符 {key}")
+            if type(value) is int and not 1 <= value <= 2147483647:
+                raise ValueError(f"参数越界 {key}")
+            site[key] = value
+    if site["hpl_type"] not in ("FP16", "FP8", "FP4") or set(site["nccl_extra"]) - {8, 64}:
+        raise ValueError("检查 hpl_type / nccl_extra")
+    if len(site["nccl_extra"]) != len(set(site["nccl_extra"])):
+        raise ValueError("nccl_extra 不允许重复规模")
+    if site["gpu_min_w"] > site["gpu_limit_w"]:
+        raise ValueError("gpu_min_w 超出功率上限")
+    for key, value in site["minima"].items():
+        if key not in {"cpu", "triad", "bf16", "fp8", "fp4", "read", "write", "randread", "randwrite"}:
+            raise ValueError(f"未知下限 {key}")
+        site["minima"][key] = ck.number(value, positive=True)
+    for meter in site["meters"]:
+        url = urlsplit(meter["url"])
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or url.query or url.fragment or not meter.get("fields")
+                or set(meter) - {"url", "fields", "expected", "ranges", "use_auth"}):
+            raise ValueError("请使用无凭据、无查询参数的 HTTPS 传感器地址，检查 fields")
+    if any(not isinstance(k, str) for k in site["switches"]):
+        raise ValueError("switches 应为主机名或 IP")
+    return site
+
+
+def hosts_from(text):
+    hosts = [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", h) for h in hosts):
+        raise ValueError("hosts.txt 每行只能有一个管理 IP 或主机名")
+    if len(hosts) != 18 or len(set(h.lower() for h in hosts)) != 18:
+        raise ValueError("GB300 NVL72 要求恰好 18 个不同计算托盘（含主控）")
+    return hosts
+
+
+def terminate(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+        proc.wait(timeout=10)
+    except sp.TimeoutExpired:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+        proc.wait()
+    except ProcessLookupError:
+        proc.wait()
+
+
+class Run:
+    terminate = staticmethod(terminate)
+
+    def __init__(self, module, seconds, hosts, site):
+        self.module, self.seconds, self.hosts, self.site = module, seconds, hosts, site
+        self.user = os.environ["SSH_USER"]
+        self.hpc = os.environ["HPC_BENCH_DIR"]
+        self.dcgm = Path(os.environ["DCGM_LOG_DIR"])
+        if not re.fullmatch(r"[a-zA-Z_][\w.-]*", self.user) or not self.hpc.startswith("/"):
+            raise ValueError("请检查 SSH_USER / HPC_BENCH_DIR")
+        self.started = stamp()
+        self.name = f"gb300_{module}_" + dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        self.root = Path(os.environ["LOG_BASE"]).resolve() / self.name
+        self.report = Path(os.environ["REPORT_DIR"]).resolve()
+        self.head = self.root / HEAD
+        self.hostfile = self.root / "hosts.txt"
+        self.online = []
+        self.records = []
+        self.snapshot = {}
+        self.lock = threading.Lock()
+        self.cancel = threading.Event()
+        self.env = {k: v for k, v in os.environ.items() if k not in ("REDFISH_USER", "REDFISH_PASS")}
+        self.env["LC_ALL"] = "C"
+
+    def folder(self, host):
+        return self.head if host == HEAD else self.root / "raw" / host
+
+    def prepare(self):
+        self.root.mkdir(parents=True, exist_ok=False)
+        self.head.mkdir()
+        self.report.mkdir(parents=True, exist_ok=True)
+        (self.root / "trays").mkdir()
+        for host in self.hosts:
+            self.folder(host).mkdir(parents=True)
+        self.hostfile.write_text("\n".join(self.hosts) + "\n", encoding="utf-8")
+        self.log(f"{self.name}  原始日志 {self.root}")
+
+    def log(self, text):
+        line = f"[{stamp()}] {text}"
+        with self.lock, (self.head / "run_summary.log").open("a", encoding="utf-8") as f:
+            print(line, file=f)
+            print(line, flush=True)
+
+    def add(self, host, item, result, *, rc=None, elapsed=None, evidence="", optional=False):
+        status, detail = result
+        row = dict(host=host, item=item, status=status, detail=str(detail),
+                   rc=rc, seconds=elapsed, evidence=evidence, optional=optional, at=stamp())
+        with self.lock, (self.head / "events.jsonl").open("a", encoding="utf-8") as f:
+            self.records.append(row)
+            print(json.dumps(row, ensure_ascii=False), file=f)
+        return status
+
+    def ssh(self, host, args):
+        return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3", f"{self.user}@{host}", shlex.join(args)]
+
+    def cmd(self, host, file, args, check=ck.collected, limit=120, *, optional=False,
+            cwd=None, binary=False):
+        """Stream stdout and stderr separately, never via a pipeline that hides exit codes."""
+        if self.cancel.is_set():
+            return ""
+        path = self.folder(host) / file
+        err = path.with_name(file + ".stderr")
+        if host != HEAD:
+            args = self.ssh(host, ["env", "LC_ALL=C", "timeout", "-k", "15", str(limit), *args])
+        started = time.monotonic()
+        reason = ""
+        with path.open("wb") as out, err.open("wb") as errors:
+            try:
+                with sp.Popen(args, stdout=out, stderr=errors, cwd=cwd, env=self.env,
+                              stdin=sp.DEVNULL, start_new_session=True) as p:
+                    while p.poll() is None:
+                        if self.cancel.is_set() or time.monotonic() - started > limit + 30:
+                            reason = "中断" if self.cancel.is_set() else "超时"
+                            terminate(p)
+                            break
+                        try:
+                            p.wait(timeout=0.5)
+                        except sp.TimeoutExpired:
+                            continue
+                    rc = p.returncode
+            except OSError as exc:
+                errors.write(str(exc).encode())
+                rc = 127
+        elapsed = round(time.monotonic() - started, 3)
+        raw = "" if binary else path.read_text(encoding="utf-8", errors="replace")
+        if reason or rc in (124, 137):
+            result = ("INCOMPLETE", reason or "命令超时或被终止")
+        elif rc:
+            result = ("ERROR", f"退出码 {rc}，见 {err.name}")
+            if rc in (226, 205) and raw and ("diag" in file or "targeted" in file):
+                diag = ck.evaluate(check, raw)
+                if diag[0] == "FAIL":
+                    result = diag
+            if optional and rc in (127, 77):
+                result = ("SKIP", "工具不可用")
+        else:
+            result = ck.evaluate(check, path if binary else raw)
+        self.add(host, file, result, rc=rc, elapsed=elapsed, evidence=file, optional=optional)
+        return raw if rc == 0 and not reason else ""
+
+    def parallel(self, phase, fn, hosts=None):
+        if self.cancel.is_set():
+            return
+        self.log(phase)
+        def safe(h):
+            try:
+                fn(h)
+            except Exception:
+                self.add(h, phase, ("ERROR", traceback.format_exc()))
+        with ThreadPoolExecutor(max_workers=18) as pool:
+            list(pool.map(safe, self.online if hosts is None else hosts))
+
+    def status(self, host=None):
+        return ck.worst(row["status"] for row in self.records
+                        if (host is None or row["host"] == host) and not row["optional"])
+
+    def archive(self):
+        for h in self.hosts:
+            if h not in self.online:
+                self.add(h, "coverage", ("INCOMPLETE", "未取得托盘身份，缺失实测数据"))
+            rows = [r for r in self.records if r["host"] == h]
+            (self.folder(h) / "results.json").write_text(
+                json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                with tarfile.open(self.root / "trays" / f"{h}_{self.module}.tar.gz", "w:gz",
+                                  compresslevel=2) as tar:
+                    tar.add(self.folder(h), arcname=h)
+            except OSError as exc:
+                self.add(h, "archive", ("ERROR", str(exc)))
+        if self.cancel.is_set():
+            self.add(HEAD, "interrupt", ("INCOMPLETE", "用户中断，保留已采集数据"))
+        status = self.status()
+        by_host = {h: self.status(h) for h in self.hosts}
+        counts = Counter(r["status"] for r in self.records if not r["optional"])
+        self.log(f"{status}  已识别托盘 {len(self.online)}/18  逐项结果见 summary.csv")
+        summary = dict(run=self.name, started=self.started, finished=stamp(), status=status,
+                       requested_seconds=self.seconds, trays=by_host, head=self.status(HEAD),
+                       counts=counts, site=self.site, snapshot=self.snapshot, results=self.records)
+        (self.root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
+                                                encoding="utf-8")
+        with (self.root / "summary.csv").open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=self.records[0].keys())
+            writer.writeheader()
+            for row in self.records:
+                writer.writerow({k: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@"))
+                                 else v for k, v in row.items()})
+        with (self.root / "summary.txt").open("w", encoding="utf-8") as f:
+            print(self.name, status, f"识别 {len(self.online)}/18，托盘状态不含整柜项", file=f)
+            print("必测检查记录", " ".join(f"{key}={counts[key]}" for key in
+                  ("PASS", "FAIL", "ERROR", "INCOMPLETE", "SKIP")), file=f)
+            print(" ".join(f"{h}={s}" for h, s in by_host.items()), file=f)
+            print("仅为已执行项目初筛。选测不参与总判定，未设下限的性能只记录。", file=f)
+            for r in sorted(self.records, key=lambda x: (x["status"] == "PASS", x["optional"],
+                                                         x["host"], x["item"])):
+                if r["status"] != "PASS" or r["detail"] != "已采集":
+                    flag = "选测 " if r["optional"] else ""
+                    print(f"{flag}{r['host']} {r['item']} {r['status']} {r['detail']}", file=f)
+        dest = self.report / self.name
+        tmp = dest.with_suffix(".tar.gz.part")
+        with tarfile.open(tmp, "w:gz", compresslevel=2) as tar:
+            for path in self.root.iterdir():
+                if path.name != "raw":
+                    tar.add(path, arcname=f"{self.name}/{path.name}")
+        tmp.replace(dest.with_suffix(".tar.gz"))
+        for ext in ("txt", "csv", "json"):
+            dest.with_suffix("." + ext).write_bytes((self.root / f"summary.{ext}").read_bytes())
+        print(f"归档 {dest}.tar.gz\n初筛 {dest}.txt", flush=True)
+        return 130 if self.cancel.is_set() else (0 if status == "PASS" else 1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="GB300 NVL72 整柜测试")
+    parser.add_argument("module", choices=MODULES)
+    parser.add_argument("seconds", type=int, nargs="?")
+    args = parser.parse_args()
+    durations = {"03_power": 600, "04_burnin_12h": 43200}
+    try:
+        seconds = args.seconds if args.seconds is not None else durations.get(args.module)
+        if seconds is not None and (args.module not in durations or not 1 <= seconds <= 2147483647):
+            parser.error("只有 03/04 接受正整数秒数")
+        hosts = hosts_from(Path(os.environ["HOSTS_FILE"]).read_text(encoding="utf-8-sig"))
+        site = load_site(Path(os.environ["ACCEPT_CONFIG"]).resolve())
+        run = Run(args.module, seconds, hosts, site)
+        run.prepare()
+        if os.name == "posix":
+            import fcntl
+            guard = (run.root.parent / ".gb300.lock").open("a")
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
+            signal.signal(sig, lambda *_: run.cancel.set())
+        try:
+            modules.execute(run)
+        except Exception:
+            run.add(HEAD, "controller", ("ERROR", traceback.format_exc()))
+        return run.archive()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"初始化或归档失败 {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
