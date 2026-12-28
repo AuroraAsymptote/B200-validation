@@ -171,6 +171,15 @@ class Checks(unittest.TestCase):
              "clat_ns": {"mean": 15000, "percentile": {"99.000000": 45000}}}}
             for n in ("read", "randread")]})
         self.assertEqual(extras.fio_result(ro_doc, {}, allow_write=False)[0], "PASS")
+        # ANSI stripping + ib_write_lat parsing + dmon_stats extraction
+        ansi_line = "\x1b[0;31m       GFLOPS = 4.0654e+05, per GPU =   58076.50\x1b[0m"
+        self.assertIn("GFLOPS = 4.0654e+05", ck.strip_ansi(ansi_line))
+        self.assertNotIn("\x1b", ck.strip_ansi(ansi_line))
+        lat_text = (" #bytes #iterations    t_min[usec]    t_max[usec]  t_typical[usec]    t_avg[usec]    t_stdev[usec]   99% percentile[usec]\n"
+                    " 8       2000          3.81           6.42         3.95               3.96           0.12             4.07\n")
+        lat = ck.parse_ib_lat(lat_text)
+        self.assertAlmostEqual(lat["avg_us"], 3.96)
+        self.assertAlmostEqual(lat["p99_us"], 4.07)
 
     def test_counter_deltas(self):
         s = nvlink_data()
@@ -218,6 +227,12 @@ class Checks(unittest.TestCase):
                                    ("1500 0","1500 0x80","FAIL"),("55","N/A","INCOMPLETE")]:
                 path.write_text(s.replace(old, new))
                 self.assertEqual(ck.dmon(path,20,runner.DEFAULTS,True)[0], want)
+            path.write_text(s)
+            stats = ck.dmon_stats(path, gpus_per_tray=4)
+            self.assertEqual(stats[0]["samples"], 20)
+            self.assertEqual(stats[0]["power_avg_w"], 1368.0)
+            self.assertEqual(stats[0]["temp_gpu_max_c"], 60.0)
+            self.assertEqual(stats[0]["throttle_events"], 0)
 
 
 class Rack(unittest.TestCase):
@@ -373,7 +388,9 @@ class Rack(unittest.TestCase):
             if cmd == "env" and "cutlass_profiler" in args:
                 return 0,"Problem ID: 1\nDisposition: Passed\nMath: 1440000 GFLOP/s\n"
             if cmd == "mpirun":
-                return 0,"Residual PASSED\n"
+                return 0, ("  ||Ax-b||_oo = 1.15e-04 ...... PASSED\n"
+                           "\x1b[0;31m       GFLOPS = 4.0654e+05, per GPU =   58076.50\x1b[0m\n"
+                           "    LU GFLOPS = 5.1503e+06, per GPU =  735750.86\x1b[0;34m\n")
             if cmd in ("tar","cat") and args != modules.BOOT and "meminfo" not in args[-1]:
                 return 77,""
             if cmd == "lscpu":
@@ -398,6 +415,10 @@ class Rack(unittest.TestCase):
                 modules.execute(run)
             self.assertEqual(run.status(),want,[r for r in run.records if r["status"]!="PASS"
                                                  and not r["optional"]][:2])
+            if idx == 1:
+                m_names = {m["name"] for m in run.metrics}
+                self.assertIn("hpl_mxp_pflops", m_names)
+                self.assertIn("hpl_mxp_lu_pflops", m_names)
         self.assertFalse(any(extras.FIO in c for _,c in self.calls))
 
     def test_monitor_guard(self):
@@ -479,6 +500,8 @@ class Rack(unittest.TestCase):
                 return 0,'{"end":{"sum_received":{"bits_per_second":180000000000}}}'
             if args[0]=="ib_write_bw":
                 return 0,"  65536   123456   0.00    395.75    5.3\n"
+            if args[0]=="ib_write_lat":
+                return 0," 8       2000          3.81           6.42         3.95               3.96           0.12             4.07\n"
             return 0,"data"
         self.reply = reply
         run = self.make("08_network")
@@ -490,6 +513,8 @@ class Rack(unittest.TestCase):
         self.assertEqual(run.status(),"PASS")
         for name in ("iperf3","ib_write_bw"):
             self.assertEqual(len([c for _,c in self.calls if c[0]==name]),36)
+        self.assertEqual(len([c for _,c in self.calls if c[0]=="ib_write_lat"]),18)
+        self.assertTrue(any(m["name"]=="rdma_8b_avg_lat_us" for m in run.metrics))
 
     def test_meter_and_no_hidden_password(self):
         import threading

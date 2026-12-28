@@ -37,6 +37,7 @@ DEFAULTS = {
     "min_driver_major": 580,
     "local_mode": False,
     "burnin_min_seconds": 43200,
+    "burnin_post_verify": True,
     "power_min_seconds": 600,
     "gpu_min_w": 1300,
     "gpu_limit_w": 1400,

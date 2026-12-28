@@ -205,6 +205,21 @@ def monitor_meter(run, meter, stop, index):
     run.add(HEAD, name, result, evidence=name)
 
 
+def _record_dmon_metrics(run, h, label, prefix):
+    path = run.folder(h) / label
+    if not path.is_file():
+        return
+    try:
+        for gpu, st in ck.dmon_stats(path, gpus_per_tray=run.gpus_per_tray).items():
+            ent = f"GPU{gpu}"
+            run.metric("05_power_burnin", h, ent, f"{prefix}_power_avg_w", st["power_avg_w"], "W",
+                       note=f"peak={st['power_peak_w']}W busy={st['busy_samples']}/{st['samples']}")
+            run.metric("05_power_burnin", h, ent, f"{prefix}_temp_gpu_max_c", st["temp_gpu_max_c"], "C",
+                       note=f"hbm_max={st['temp_hbm_max_c']}C sm_avg={st['sm_clock_avg_mhz']}MHz thr={st['throttle_events']}")
+    except Exception:
+        pass
+
+
 def stress(run, is_power):
     from modules import diag, mndiag
     g_cnt = run.gpus_per_tray
@@ -218,6 +233,7 @@ def stress(run, is_power):
             run.add(h, "targeted_dmon.log", ck.evaluate(
                 lambda p: ck.dmon(p, 1, run.site, False, gpus_per_tray=g_cnt),
                 run.folder(h)/"targeted_dmon.log"), evidence="targeted_dmon.log")
+            _record_dmon_metrics(run, h, "targeted_dmon.log", "targeted")
     label = "power_dmon.log" if is_power else "burnin_dmon.log"
     meters = list(run.site["meters"])
     if not meters and os.environ.get("POWER_SHELF_IP"):
@@ -257,3 +273,4 @@ def stress(run, is_power):
         run.add(h, label, ck.evaluate(
             lambda p: ck.dmon(p, run.seconds, run.site, is_power, gpus_per_tray=g_cnt),
             run.folder(h)/label), evidence=label)
+        _record_dmon_metrics(run, h, label, "power" if is_power else "burnin")
