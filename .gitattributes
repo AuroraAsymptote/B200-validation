@@ -1,8 +1,7 @@
+* text=auto eol=lf
 *.sh text eol=lf
 *.py text eol=lf
-*.md text eol=lf
+*.c text eol=lf
 *.json text eol=lf
+*.md text eol=lf
 *.example text eol=lf
-
-/.gitattributes export-ignore
-/.gitignore export-ignore
