@@ -147,9 +147,24 @@ class Checks(unittest.TestCase):
         per_g = ck.bandwidth_per_gpu(mat, "device_to_device_memcpy_write_ce", 4)
         self.assertEqual(per_g[0]["valid_peers"], 3)
         self.assertEqual(per_g[0]["p5"], 810.0)
-        # NCCL table extraction
+        # NCCL table extraction & real alltoall N/A + 16B alignment
         rows = ck.nccl_table(nccl_log())
         self.assertTrue(any(r["size_bytes"] == 2**33 and r["oop_busbw"] == 770.0 for r in rows))
+        alltoall_log = ("# size #wrong #wrong\n"
+                        + "".join(f"{max(112, (2**i) - ((2**i) % 112))} 1 float none -1 2.3 3.4 645.3 0 2.4 3.5 658.9 N/A\n"
+                                  for i in range(7, 34))
+                        + "# Out of bounds values : 0 OK\n")
+        self.assertEqual(ck.nccl(alltoall_log, 7, max_bytes=8 * 2**30)[0], "PASS")
+        self.assertEqual(ck.nccl(alltoall_log.replace("645.3 0", "645.3 1", 1), 7, max_bytes=8 * 2**30)[0], "FAIL")
+        # Verify nccl_tests.sh is invoked WITHOUT --gpu-affinity (avoiding single-GPU rank isolation bug)
+        with patch.dict(os.environ, SSH_USER="root", HPC_BENCH_DIR="/opt/hpc",
+                        DCGM_LOG_DIR="/tmp", LOG_BASE="/tmp", REPORT_DIR="/tmp"):
+            dummy_run = runner.Run("02_comm_nvlink", None, HOSTS, runner.DEFAULTS.copy())
+            nccl_cmd = modules.mpi(dummy_run, "microbenchmarks/nccl_tests.sh", ["--op", "allreduce"],
+                                   72, with_gpu_affinity=False)
+            self.assertNotIn("--gpu-affinity", nccl_cmd)
+            hpl_cmd = modules.mpi(dummy_run, "hpl-mxp.sh", [], 72, with_gpu_affinity=True)
+            self.assertIn("--gpu-affinity", hpl_cmd)
         # Read-only fio (Sheet 10 M.2 system disk)
         ro_doc = json.dumps({"jobs": [
             {"jobname": n, "error": 0, "read": {"iops": 200000, "bw_bytes": 6500000000,

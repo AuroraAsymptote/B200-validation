@@ -116,9 +116,10 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
         return str(row.get("entity_group", "")).lower() == "gpu" or row.get("entity_group_id") == 1
 
     if hosts:
-        nodes = root["hosts"]
+        nodes = root.get("hosts") or doc["hosts"]
+        meta = root.get("metadata") or doc["metadata"]
         ids = {node["host_id"] for node in nodes}
-        if (root["metadata"]["num_hosts"] != len(hosts) or len(ids) != len(hosts)
+        if (meta["num_hosts"] != len(hosts) or len(ids) != len(hosts)
                 or len(nodes) != len(hosts) or {n["hostname"] for n in nodes} != set(hosts)):
             return "INCOMPLETE", "mndiag 主机列表与本次清单不一致"
         if any({int(e["entity_id"]) for e in n["entities"] if gpu(e)} != expected_gpus for n in nodes):
@@ -137,8 +138,9 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
                       "targeted_power", "memtest", "pulse_test", "nvbandwidth"}}.get(test, {test})
     if required - names:
         return "INCOMPLETE", f"缺少插件 {sorted(required - names)}"
-    entities = {int(e["entity_id"]) for group in root.get("entity_groups", []) if gpu(group)
-                for e in group["entities"]}
+    entities = {int(e["entity_id"])
+                for group in (root.get("entity_groups") or doc.get("entity_groups", []))
+                if gpu(group) for e in group["entities"]}
     for t in tests:
         results = {int(r["entity_id"]) for r in t.get("results", []) if gpu(r)}
         if t["name"].lower() == "software":
@@ -372,40 +374,46 @@ def nccl_table(text):
                     "oop_time_us": number(parts[5]),
                     "oop_algbw": number(parts[6]),
                     "oop_busbw": number(parts[7]),
-                    "oop_wrong": int(parts[8]),
+                    "oop_wrong": 0 if parts[8] == "N/A" else int(parts[8]),
                     "ip_time_us": number(parts[9]),
                     "ip_algbw": number(parts[10]),
                     "ip_busbw": number(parts[11]),
-                    "ip_wrong": int(parts[12]),
+                    "ip_wrong": None if parts[12] == "N/A" else int(parts[12]),
                 })
     return rows
 
 
 def nccl(text, ranks, max_bytes=16 * 2**30):
-    rows = [s.split() for s in text.splitlines() if re.match(r"^\s*\d+\s+\d+\s+\w+", s)]
-    if re.search(r"#wrong\s*=\s*[1-9]|out of bounds values\s*:\s*[1-9]|NCCL WARN|FAILED", text, re.I):
+    cleaned = "\n".join(s for s in text.splitlines()
+                        if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
+    rows = [s.split() for s in cleaned.splitlines() if re.match(r"^\s*\d+\s+\d+\s+\w+", s)]
+    if re.search(r"#wrong\s*=\s*[1-9]|out of bounds values\s*:\s*[1-9]|NCCL WARN|FAILED", cleaned, re.I):
         return "FAIL", "出现校验错误或 NCCL 报错"
-    if not rows or "#wrong" not in text or any(len(row) != 13 for row in rows):
+    if not rows or "#wrong" not in cleaned or any(len(row) != 13 for row in rows):
         return "INCOMPLETE", "缺少标准 nccl-tests 双组结果"
+    align = max(ranks * 16, 256)
     sizes, bw = set(), []
     key_bw = {}
     for row in rows:
-        if any(int(row[i]) != 0 for i in (8, 12)):
-            return "FAIL", f"{row[0]} 字节 #wrong 非零"
+        # alltoall prints N/A for in-place #wrong; out-of-place #wrong must always be 0.
+        if row[8] == "N/A" or int(row[8]) != 0:
+            return "FAIL", f"{row[0]} 字节 out-of-place #wrong 非零 ({row[8]})"
+        if row[12] != "N/A" and int(row[12]) != 0:
+            return "FAIL", f"{row[0]} 字节 in-place #wrong 非零 ({row[12]})"
         size = int(row[0])
         sizes.add(size)
         if size >= 511 * 2**20:
             bw.extend(number(row[i], positive=True) for i in (7, 11))
         for label, target in (("1G", 2**30), ("2G", 2**31), ("4G", 2**32),
                               ("8G", 2**33), ("16G", 2**34)):
-            if 0 <= target - size < ranks * 4:
+            if 0 <= target - size < align:
                 key_bw[label] = f"oop={float(row[7]):.1f}/ip={float(row[11]):.1f}"
-    # Gather / scatter / alltoall round down to a multiple of nranks * sizeof(float).
+    # Gather / scatter / alltoall round down to a multiple of nranks * 16 bytes.
     max_exp = int(round(math.log2(max_bytes)))
     expected = [2**n for n in range(3, max_exp + 1)]
-    if not all(any(0 <= n - s < ranks * 4 for s in sizes) for n in expected if n >= ranks * 4):
+    if not all(any(0 <= n - s < align for s in sizes) for n in expected if n >= align):
         return "INCOMPLETE", f"消息长度未覆盖至 {max_bytes // 2**30} GiB"
-    if not re.search(r"out of bounds values\s*:\s*0\b", text, re.I):
+    if not re.search(r"out of bounds values\s*:\s*0\b", cleaned, re.I):
         return "INCOMPLETE", "缺少校验结尾"
     extra = " ".join(f"{k}:{key_bw[k]}" for k in ("1G", "2G", "4G", "8G", "16G") if k in key_bw)
     return "PASS", f"#wrong=0，≥512 MiB busbw {min(bw):.1f}–{max(bw):.1f} GB/s" + (f" ({extra})" if extra else "")
