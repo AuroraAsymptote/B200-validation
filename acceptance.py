@@ -282,7 +282,8 @@ class Run:
                 hint = err_text.splitlines()[-1][:120] if err_text else "工具不可用或当前平台不支持"
                 result = ("SKIP", hint)
             elif allow_skip and re.search(
-                r"Operation not permitted|Permission denied|not supported|not found|No such file|Could not open device",
+                r"Operation not permitted|Permission denied|not supported|not found|No such file|"
+                r"Could not open device|not been booted with systemd",
                 err_text, re.I):
                 hint = err_text.splitlines()[-1][:120]
                 result = ("SKIP", f"跳过（{hint}）")

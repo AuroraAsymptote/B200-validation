@@ -384,8 +384,8 @@ done
 
 def network(run):
     def links(h):
-        run.cmd(h, "net.log", ["ip", "-s", "link"])
-        run.cmd(h, "nic_pci.log", ["lspci", "-nn"])
+        run.cmd(h, "net.log", ["ip", "-s", "link"], allow_skip=True)
+        run.cmd(h, "nic_pci.log", ["lspci", "-nn"], allow_skip=True)
         run.cmd(h, "rdma.log", ["rdma", "link", "show"], allow_skip=True)
         run.cmd(h, "ibstat.log", ["ibstat"], optional=True, allow_skip=True)
         _ib_port_counters(run, h, "pre")

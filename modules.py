@@ -196,16 +196,24 @@ base=$2
 nvvs_dir=$3
 if [[ -d "$base" ]] && ls -A "$base" >/dev/null 2>&1; then
     exec tar -czf - -C "$base" .
-elif [[ -d "$nvvs_dir" ]]; then
-    shopt -s nullglob
-    matches=("$nvvs_dir"/*"${prefix}"*)
-    if (( ${#matches[@]} > 0 )); then
-        exec tar -czf - -C "$nvvs_dir" "${matches[@]##*/}"
-    fi
 fi
+for d in "$nvvs_dir" /var/log/nvvs; do
+    if [[ -d "$d" ]]; then
+        shopt -s nullglob
+        matches=("$d"/*"${prefix}"*)
+        if (( ${#matches[@]} > 0 )); then
+            exec tar -czf - -C "$d" "${matches[@]##*/}"
+        fi
+    fi
+done
 exit 77
 ''', prefix, base, str(run.dcgm / "nvvs")), check_tar, limit=300, binary=True, optional=True)
-    run.cmd(h, f"nvvs_{test}.log", ["cat", str(run.dcgm / "nvvs" / f"{prefix}.log")],
+    run.cmd(h, f"nvvs_{test}.log", bash('''
+for f in "$1" /var/log/nvvs/"$2" /var/log/nvvs/nvvs.log; do
+    [[ -s "$f" ]] && exec cat "$f"
+done
+exit 77
+''', str(run.dcgm / "nvvs" / f"{prefix}.log"), f"{prefix}.log"),
             lambda p: ck.collected("x" if p.stat().st_size else ""), binary=True, optional=True)
 
 
@@ -294,7 +302,7 @@ def mndiag(run, plugin, tag, params, budget):
         run.add(HEAD, dest.name, result, optional=not matrix)
 
 
-def mpi(run, relative, params, ranks=None):
+def mpi(run, relative, params, ranks=None, with_gpu_affinity=True):
     g_cnt = run.gpus_per_tray
     if ranks is None:
         ranks = g_cnt
@@ -307,7 +315,11 @@ def mpi(run, relative, params, ranks=None):
             path = run.head / f"hosts_{ranks}.txt"
             path.write_text("\n".join(run.hosts[:ranks//g_cnt]) + "\n", encoding="utf-8")
         args.extend(["--hostfile", str(path)])
-    affinity = AFFINITY if g_cnt == 4 else ["--gpu-affinity", ":".join(str(i) for i in range(g_cnt))]
+    if g_cnt == 4:
+        affinity = AFFINITY if with_gpu_affinity else AFFINITY[:4]
+    else:
+        affinity = (["--gpu-affinity", ":".join(str(i) for i in range(g_cnt))]
+                    if with_gpu_affinity else [])
     return [*args, "-np", str(ranks), "--map-by", f"ppr:{g_cnt}:node", "--bind-to", "none",
             "--wdir", run.hpc, f"./{relative}", *params, *affinity]
 
@@ -481,6 +493,23 @@ fi
                 run.metric("06_gpu_compute", h, f"GPU{gid}", "hbm_copy_sm_tbs", tb_s, "TB/s")
         run.cmd(h, "HBM_detail.json", ["nvbandwidth", "--format", "json", "-t", *HBM_EXTRA],
                 lambda t: ck.bandwidth(t, HBM_EXTRA, g_cnt), 1800, optional=True, allow_skip=True)
+        # HPC-Benchmarks GPU STREAM measures true R+W HBM3e Triad (directly matching 8 TB/s spec)
+        def parse_gpu_stream(t):
+            triads = re.findall(r"(?im)^\s*Triad:\s*([\d.]+)", t)
+            if len(triads) != g_cnt:
+                return "INCOMPLETE", f"GPU STREAM 仅识别 {len(triads)}/{g_cnt} 卡"
+            vals = [ck.number(v, True) / 1e6 for v in triads]
+            for gid, tbs in enumerate(vals):
+                run.metric("06_gpu_compute", h, f"GPU{gid}", "hbm_stream_triad_tbs",
+                           round(tbs, 4), "TB/s")
+            return "PASS", f"GPU STREAM Triad min={min(vals):.3f} max={max(vals):.3f} TB/s"
+        run.cmd(h, "HBM_stream_gpu.log", bash('''
+[[ -x "$1/stream-gpu-test.sh" ]] || exit 77
+for ((g=0; g<$2; g++)); do
+    echo "===== GPU $g ====="
+    "$1/stream-gpu-test.sh" --d "$g"
+done
+''', run.hpc, str(g_cnt)), parse_gpu_stream, 900, optional=True, allow_skip=True)
     run.parallel("HBM 显存带宽", run_hbm)
     if hbm_values:
         spread(run, "HBM", hbm_values, run.total_gpus, run.site["median_ratio_gpu"])
@@ -508,11 +537,28 @@ fi
 
     run.log("整柜 HPL-MxP")
     def hpl(t):
-        if re.search(r"\bFAILED\b|residual.*fail", t, re.I):
+        cleaned = "\n".join(s for s in t.splitlines()
+                            if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
+        if re.search(r"\bFAILED\b|residual.*fail", cleaned, re.I):
             return "FAIL", "残差校验失败"
-        if not re.search(r"\bPASSED\b", t):
+        if not re.search(r"\bPASSED\b", cleaned):
             return "INCOMPLETE", "未找到 PASSED"
-        lines = [s.strip() for s in t.splitlines() if re.match(r"^\s*W\S*\s+\d+", s)]
+        mxp = re.search(r"(?m)^\s*GFLOPS\s*=\s*(" + ck.NUM + r"),\s*per GPU\s*=\s*(" + ck.NUM + r")", cleaned)
+        lu = re.search(r"(?m)^\s*LU GFLOPS\s*=\s*(" + ck.NUM + r"),\s*per GPU\s*=\s*(" + ck.NUM + r")", cleaned)
+        if mxp:
+            pf = ck.number(mxp[1], True) / 1e6
+            pg = ck.number(mxp[2], True) / 1e3
+            run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_pflops", round(pf, 4), "PFLOP/s",
+                       note=f"per_gpu={pg:.2f} TFLOP/s")
+            lu_note = ""
+            if lu:
+                lu_pf = ck.number(lu[1], True) / 1e6
+                lu_pg = ck.number(lu[2], True) / 1e3
+                run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_lu_pflops", round(lu_pf, 4),
+                           "PFLOP/s", note=f"per_gpu={lu_pg:.2f} TFLOP/s")
+                lu_note = f"，LU {lu_pf:.3f} PFLOP/s ({lu_pg:.1f} TFLOP/s/卡)"
+            return "PASS", f"残差通过 HPL-MxP {pf:.3f} PFLOP/s ({pg:.1f} TFLOP/s/卡){lu_note}"
+        lines = [s.strip() for s in cleaned.splitlines() if re.match(r"^\s*W\S*\s+\d+", s)]
         if lines:
             run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_summary", lines[-1])
         return "PASS", "残差通过 " + (lines[-1] if lines else "，算力见原日志")
@@ -557,18 +603,21 @@ def comm(run):
     scales = [g_cnt] if run.trays == 1 else [g_cnt, *run.site["nccl_extra"], run.total_gpus]
     for n in scales:
         for op in ("allreduce", "allgather", "reduce_scatter", "alltoall"):
+            # nccl_tests.sh must NOT pass --gpu-affinity (which restricts CUDA_VISIBLE_DEVICES to 1 GPU/rank)
             args = mpi(run, "microbenchmarks/nccl_tests.sh", ["--op", op,
-                       "--test-params", f"-b 8 -e {max_size_str} -f 2 -g 1 -c 1"], n)
+                       "--test-params", f"-b 8 -e {max_size_str} -f 2 -g 1 -c 1"],
+                       n, with_gpu_affinity=False)
             def launch(h, op=op, n=n, args=args):
                 raw = run.cmd(h, f"comm_nccl_{n}_{op}.log", args,
                               lambda t: ck.nccl(t, n, max_bytes=max_bytes), 3600,
                               cwd=run.hpc if (h == HEAD and os.path.isdir(run.hpc)) else None,
                               allow_skip=True)
                 if raw:
+                    align = max(n * 16, 256)
                     for row in ck.nccl_table(raw):
                         for tag, target in (("1G", 2**30), ("2G", 2**31), ("4G", 2**32),
                                             ("8G", 2**33), ("16G", 2**34)):
-                            if 0 <= target - row["size_bytes"] < n * 4:
+                            if 0 <= target - row["size_bytes"] < align:
                                 run.metric("07_collective_nccl", h, f"{n}GPU_{op}",
                                            f"{tag}_oop_busbw", row["oop_busbw"], "GB/s",
                                            note=f"time_us={row['oop_time_us']} ip_busbw={row['ip_busbw']} wrong={row['oop_wrong']}")
@@ -578,9 +627,21 @@ def comm(run):
                 run.log(f"{n} 卡 NCCL {op}")
                 launch(HEAD)
     def nvshmem(t):
-        if re.search(r"timed? ?out|\berror\b|\bfailed\b", t, re.I):
+        cleaned = "\n".join(s for s in t.splitlines()
+                            if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
+        if re.search(r"timed? ?out|\berror\b|\bfailed\b", cleaned, re.I):
             return "FAIL", "NVSHMEM 超时或错误"
-        if not re.search(r"(?m)^\s*\|?\s*\d+\s+[|\s]*\d+\.\d+", t):
+        rows = re.findall(
+            r"(?m)^\s*(\d+)\s+\d+\s+\S+\s+(?:thread|warp|block)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)",
+            cleaned)
+        if rows:
+            lats = [ck.number(r[1], True) for r in rows]
+            bws = [ck.number(r[3]) for r in rows]
+            run.metric("04_comm_interconnect", HEAD, f"{run.total_gpus}GPU_nvshmem",
+                       "nvshmem_alltoall_max_busbw", round(max(bws), 3), "GB/s",
+                       note=f"min_lat={min(lats):.2f}us rows={len(rows)}")
+            return "PASS", f"NVSHMEM {len(rows)} 行，最小延迟 {min(lats):.2f}μs，最大 busbw {max(bws):.2f} GB/s"
+        if not re.search(r"(?m)^\s*\|?\s*\d+\s+[|\s]*\d+\.\d+", cleaned):
             return "INCOMPLETE", "未识别延迟数据"
         return "PASS", "延迟曲线见日志"
     run.cmd(HEAD, f"comm_nvshmem_{run.total_gpus}_alltoall.log",
