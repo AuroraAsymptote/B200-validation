@@ -16,8 +16,11 @@ HEAD = "mut_headnode"
 AFFINITY = ["--cpu-affinity", "0-35:36-71:72-107:108-143",
             "--mem-affinity", "0:0:1:1", "--gpu-affinity", "0:1:2:3"]
 SUT = ["device_to_device_memcpy_write_ce", "device_to_device_memcpy_read_ce"]
+SUT_BIDIR = ["device_to_device_bidirectional_memcpy_write_ce",
+             "device_to_device_bidirectional_memcpy_read_ce"]
 C2C = ["host_to_device_memcpy_ce", "device_to_host_memcpy_ce",
        "host_to_device_bidirectional_memcpy_ce", "device_to_host_bidirectional_memcpy_ce"]
+HBM_EXTRA = ["device_local_read_sm", "device_local_write_sm", "device_local_copy_tma"]
 BOOT = ["cat", "/proc/sys/kernel/random/boot_id"]
 
 
@@ -32,6 +35,7 @@ def stored(run, host, file):
 
 def execute(run):
     module = run.module[:2]
+    g_cnt = run.gpus_per_tray
     boot = {}
     devices = {}
     def identify(h):
@@ -40,21 +44,31 @@ def execute(run):
             return
         boot[h] = value
         if module in ("00", "01", "02", "03", "04", "09"):
-            text = run.cmd(h, "inventory.csv",
-                           ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,driver_version,vbios_version",
-                            "--format=csv,noheader,nounits"], ck.inventory)
-            devices[h] = list(csv.reader(text.splitlines(), skipinitialspace=True))
+            text = run.cmd(
+                h, "inventory.csv",
+                ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,driver_version,vbios_version",
+                 "--format=csv,noheader,nounits"],
+                lambda t: ck.inventory(
+                    t, gpus_per_tray=g_cnt, min_mem_mib=run.site["gpu_min_mem_mib"],
+                    name_regex=run.site["gpu_name_regex"],
+                    min_driver=run.site["min_driver_major"]))
+            rows = list(csv.reader(text.splitlines(), skipinitialspace=True))
+            devices[h] = rows
+            for row in rows:
+                if len(row) == 6:
+                    run.metric("03_gpu_health", h, f"GPU{row[0]}", "gpu_uuid", row[1])
+                    run.metric("03_gpu_health", h, f"GPU{row[0]}", "visible_mem_mib", row[3], "MiB")
     run.parallel("核对托盘身份与设备清单", identify, run.hosts)
     run.online = [h for h in run.hosts if h in boot]
-    complete = len(set(boot.values())) == 18
+    complete = len(set(boot.values())) == run.trays
     if not complete:
         run.add(HEAD, "hosts", ("INCOMPLETE", "有托盘离线、身份重复或系统启动 ID 无法读取"))
     else:
-        run.add(HEAD, "hosts", ("PASS", "18 个不同托盘"))
+        run.add(HEAD, "hosts", ("PASS", f"{run.trays} 个不同托盘"))
     if devices:
         rows = [row for group in devices.values() for row in group]
-        if len(rows) != 72 or len({row[1] for row in rows if len(row) == 6}) != 72:
-            run.add(HEAD, "gpu_count", ("INCOMPLETE", "未取得 72 个唯一 GPU UUID"))
+        if len(rows) != run.total_gpus or len({row[1] for row in rows if len(row) == 6}) != run.total_gpus:
+            run.add(HEAD, "gpu_count", ("INCOMPLETE", f"未取得 {run.total_gpus} 个唯一 GPU UUID"))
         elif len({row[4] for row in rows}) != 1:
             run.add(HEAD, "driver", ("FAIL", "托盘间驱动不一致"))
     try:
@@ -88,22 +102,58 @@ def execute(run):
 
 def snapshot(run, h, phase):
     module = run.module[:2]
+    g_cnt = run.gpus_per_tray
+    l_cnt = run.site["nvlinks_per_gpu"]
     after = phase == "post"
     if module in ("01", "04"):
-        run.cmd(h, f"gpu_{phase}.xml", ["nvidia-smi", "-q", "-x"], ck.gpu_xml)
+        prev_xml = stored(run, h, "gpu_pre.xml") if after else None
+        xml_raw = run.cmd(h, f"gpu_{phase}.xml", ["nvidia-smi", "-q", "-x"],
+                          lambda t: ck.gpu_xml(t, fabric=False, gpus_per_tray=g_cnt, prev_text=prev_xml))
+        if xml_raw and after:
+            try:
+                for row in ck.gpu_xml_metrics(xml_raw):
+                    run.metric("03_gpu_health", h, f"GPU{row['index']}", "volatile_ue", row["vol_ue"])
+                    run.metric("03_gpu_health", h, f"GPU{row['index']}", "aggregate_ue", row["agg_ue"])
+                    run.metric("03_gpu_health", h, f"GPU{row['index']}", "remap_failure", row["remap_failure"])
+            except Exception:
+                pass
+    if module == "04" and after:
+        # Sheet 05: check for dropped GPUs during burn-in
+        pre_inv = list(csv.reader(stored(run, h, "inventory.csv").splitlines(), skipinitialspace=True))
+        pre_uuids = sorted(r[1] for r in pre_inv if len(r) >= 2)
+        post_raw = run.cmd(
+            h, "inventory_post.csv",
+            ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,driver_version,vbios_version",
+             "--format=csv,noheader,nounits"])
+        post_inv = list(csv.reader(post_raw.splitlines(), skipinitialspace=True))
+        post_uuids = sorted(r[1] for r in post_inv if len(r) >= 2)
+        dropped = len(set(pre_uuids) - set(post_uuids))
+        run.add(h, "gpu_drop_check", ck.verdict(
+            post_uuids == pre_uuids and len(post_uuids) == g_cnt,
+            f"测后在位 {len(post_uuids)}/{g_cnt} 卡，掉卡 {dropped}"))
+        run.metric("05_power_burnin", h, "tray", "dropped_gpus", dropped)
     if module in ("02", "04"):
-        run.cmd(h, f"nvlink_{phase}.log", ["nvidia-smi", "nvlink", "-s"], ck.links)
+        run.cmd(h, f"nvlink_{phase}.log", ["nvidia-smi", "nvlink", "-s"],
+                lambda t: ck.links(t, gpus_per_tray=g_cnt, links_per_gpu=l_cnt))
         err = run.cmd(h, f"nvlink_err_{phase}.log", ["nvidia-smi", "nvlink", "-e"])
         if after:
             run.add(h, "nvlink_delta", ck.evaluate(
-                lambda t: ck.counters(stored(run, h, "nvlink_err_pre.log"), t), err))
+                lambda t: ck.counters(stored(run, h, "nvlink_err_pre.log"), t,
+                                      gpus_per_tray=g_cnt, links_per_gpu=l_cnt), err))
         else:
             run.cmd(h, "topo.log", ["nvidia-smi", "topo", "-p2p", "n"])
     if module in ("03", "04"):
         power.snapshot(run, h, phase)
-    kernel = run.cmd(h, f"dmesg_{phase}.log", ["dmesg"])
-    if after:
-        run.add(h, "Xid", ck.xid(stored(run, h, "dmesg_pre.log"), kernel))
+    kernel = run.cmd(h, f"dmesg_{phase}.log", ["dmesg"], allow_skip=True)
+    if after and kernel and stored(run, h, "dmesg_pre.log"):
+        pre_k = stored(run, h, "dmesg_pre.log")
+        run.add(h, "Xid", ck.xid(pre_k, kernel))
+        run.add(h, "PCIe_AER", ck.pcie_aer(pre_k, kernel))
+        if module == "04":
+            run.add(h, "RAS", ck.ras_errors(pre_k, kernel))
+    elif after:
+        run.add(h, "Xid", ("SKIP", "内核日志不可读，无法比对 Xid"), optional=True)
+        run.add(h, "PCIe_AER", ("SKIP", "内核日志不可读，无法比对 PCIe AER"), optional=True)
 
 
 def check_tar(path):
@@ -118,23 +168,44 @@ def check_tar(path):
 
 
 def diag(run, h, test, file):
-    # The host engine creates server-side artifacts. Use a different directory for every test.
-    base = f"/var/tmp/{run.name}-dcgm-{test}"
-    args = ["dcgmi", "diag", "-r", test, "-j", "--statspath", base,
-            "--log-filename", f"{run.name}-{test}.log"]
-    if test == "4":
-        args.extend(["-p", "nvbandwidth.is_allowed=true"])
+    """Run dcgmi diag supporting both DCGM 4.8+ (--stats-prefix) and DCGM 4.7 (--statspath)."""
+    g_cnt = run.gpus_per_tray
+    prefix = f"{run.name}-{test}"
+    base = f"/var/tmp/{prefix}-dcgm"
+    extra_params = ["-p", "nvbandwidth.is_allowed=true"] if test == "4" else []
     run.cmd(h, file, bash('''
-mkdir -m 0750 -- "$1"
-if [[ $EUID == 0 ]] && id -u nvidia-dcgm >/dev/null 2>&1; then
-    chown nvidia-dcgm -- "$1"
+command -v dcgmi >/dev/null 2>&1 || exit 77
+test_name=$1
+prefix=$2
+base=$3
+shift 3
+if dcgmi diag --help 2>&1 | grep -q -- '--stats-prefix'; then
+    exec dcgmi diag -r "$test_name" -j --stats-prefix "$prefix" --log-filename "${prefix}.log" "$@"
+else
+    mkdir -m 0750 -p -- "$base"
+    if [[ $EUID == 0 ]] && id -u nvidia-dcgm >/dev/null 2>&1; then
+        chown nvidia-dcgm -- "$base"
+    fi
+    exec dcgmi diag -r "$test_name" -j --statspath "$base" --log-filename "${prefix}.log" "$@"
 fi
-shift
-exec "$@"
-''', base, *args), lambda t: ck.dcgm(t, test), 10800)
-    run.cmd(h, f"stats_{test}.tar.gz", ["tar", "-czf", "-", "-C", base, "."], check_tar,
-            limit=300, binary=True, optional=True)
-    run.cmd(h, f"nvvs_{test}.log", ["cat", str(run.dcgm / "nvvs" / f"{run.name}-{test}.log")],
+''', test, prefix, base, *extra_params),
+            lambda t: ck.dcgm(t, test, gpus_per_tray=g_cnt), 10800, allow_skip=True)
+    run.cmd(h, f"stats_{test}.tar.gz", bash('''
+prefix=$1
+base=$2
+nvvs_dir=$3
+if [[ -d "$base" ]] && ls -A "$base" >/dev/null 2>&1; then
+    exec tar -czf - -C "$base" .
+elif [[ -d "$nvvs_dir" ]]; then
+    shopt -s nullglob
+    matches=("$nvvs_dir"/*"${prefix}"*)
+    if (( ${#matches[@]} > 0 )); then
+        exec tar -czf - -C "$nvvs_dir" "${matches[@]##*/}"
+    fi
+fi
+exit 77
+''', prefix, base, str(run.dcgm / "nvvs")), check_tar, limit=300, binary=True, optional=True)
+    run.cmd(h, f"nvvs_{test}.log", ["cat", str(run.dcgm / "nvvs" / f"{prefix}.log")],
             lambda p: ck.collected("x" if p.stat().st_size else ""), binary=True, optional=True)
 
 
@@ -151,6 +222,11 @@ tar -czf - -C "$2" .
 def mndiag(run, plugin, tag, params, budget):
     if run.cancel.is_set():
         return
+    if run.trays < 2:
+        run.add(HEAD, tag, ("SKIP", "单托盘模式跳过多节点 mndiag"), optional=True)
+        return
+    g_cnt = run.gpus_per_tray
+    expected_gpus = set(range(g_cnt))
     run.log(f"{tag}  {params}")
     def metadata(p):
         try:
@@ -163,13 +239,14 @@ def mndiag(run, plugin, tag, params, budget):
     start = time.monotonic()
     raw = run.cmd(HEAD, tag+".json", ["dcgmi", "mndiag", "--hostfile", str(run.hostfile),
             "--run", plugin, "--parameters", params, "-j"],
-            lambda t: ck.dcgm(t, plugin, run.hosts), budget+300)
+            lambda t: ck.dcgm(t, plugin, run.hosts, gpus_per_tray=g_cnt), budget+300)
     elapsed = time.monotonic()-start
     # Preserve the original head report and give each tray its own matching entity rows.
     try:
         doc = json.loads(raw)
-        test = doc["test_categories"][0]["tests"][0]
-        by_name = {n["hostname"]: n["host_id"] for n in doc["hosts"]}
+        root = doc.get("DCGM Diagnostic") or doc.get("DCGM GPU Diagnostic") or doc
+        test = root["test_categories"][0]["tests"][0]
+        by_name = {n["hostname"]: n["host_id"] for n in root["hosts"]}
         for h in run.hosts:
             rows = [r for r in test.get("results", []) if h in by_name and r["host_id"] == by_name[h]
                     and (r.get("entity_group_id") == 1 or r.get("entity_group","").lower() == "gpu")]
@@ -178,7 +255,7 @@ def mndiag(run, plugin, tag, params, budget):
             states = {r["entity_id"]: r["status"] for r in rows}
             if any(str(s).lower() in ("fail", "failed") for s in states.values()):
                 state = "FAIL"
-            elif set(states) != ck.GPUS or len(rows) != 4:
+            elif set(states) != expected_gpus or len(rows) != g_cnt:
                 state = "INCOMPLETE"
             else:
                 state = ck.worst({"pass": "PASS", "skip": "SKIP", "not run": "SKIP"}.get(
@@ -201,9 +278,15 @@ def mndiag(run, plugin, tag, params, budget):
                 raise OSError("未发现本轮更新")
             shutil.copyfile(src, dest)
             if matrix:
+                text = dest.read_text(encoding="utf-8", errors="replace")
                 result = ck.evaluate(lambda s: ck.bandwidth(s, ["multinode_"+n for n in SUT],
-                                                             72, run.site["mut_gbs"]),
-                                     dest.read_text(encoding="utf-8", errors="replace"))
+                                                             run.total_gpus, run.site["mut_gbs"]), text)
+                for mname in ["multinode_"+n for n in SUT]:
+                    per_g = ck.bandwidth_per_gpu(text, mname, run.total_gpus)
+                    for gid, stats in per_g.items():
+                        run.metric("04_comm_interconnect", HEAD, f"RANK{gid}",
+                                   f"{mname}_mean_gbs", stats["mean"], "GB/s",
+                                   note=f"peers={stats['valid_peers']} min={stats['min']} p5={stats['p5']}")
             else:
                 result = ("PASS", "已采集")
         except OSError as exc:
@@ -211,26 +294,30 @@ def mndiag(run, plugin, tag, params, budget):
         run.add(HEAD, dest.name, result, optional=not matrix)
 
 
-def mpi(run, relative, params, ranks=4):
+def mpi(run, relative, params, ranks=None):
+    g_cnt = run.gpus_per_tray
+    if ranks is None:
+        ranks = g_cnt
     args = ["mpirun"]
     if run.user == "root":
         args.append("--allow-run-as-root")
-    if ranks > 4:
+    if ranks > g_cnt:
         path = run.hostfile
-        if ranks != 72:
+        if ranks != run.total_gpus:
             path = run.head / f"hosts_{ranks}.txt"
-            path.write_text("\n".join(run.hosts[:ranks//4]) + "\n", encoding="utf-8")
+            path.write_text("\n".join(run.hosts[:ranks//g_cnt]) + "\n", encoding="utf-8")
         args.extend(["--hostfile", str(path)])
-    return [*args, "-np", str(ranks), "--map-by", "ppr:4:node", "--bind-to", "none",
-            "--wdir", run.hpc, f"./{relative}", *params, *AFFINITY]
+    affinity = AFFINITY if g_cnt == 4 else ["--gpu-affinity", ":".join(str(i) for i in range(g_cnt))]
+    return [*args, "-np", str(ranks), "--map-by", f"ppr:{g_cnt}:node", "--bind-to", "none",
+            "--wdir", run.hpc, f"./{relative}", *params, *affinity]
 
 
 def gemm(run, h, mode, values):
+    g_cnt = run.gpus_per_tray
     file = f"gpu_gemm_{mode}"
     path = f"{run.root}/{file}"
     args = mpi(run, "microbenchmarks/gemm_tests.sh",
-               ["--params", f"--type=fp64emu2 --mode={mode} --iter=128 --verbose"])
-    # Preserve the MPI rank environment for the HPC wrapper and its GPU affinity.
+               ["--params", f"--type=fp64emu2 --mode={mode} --iter=128 --verbose"], ranks=g_cnt)
     wrapper = args.index("./microbenchmarks/gemm_tests.sh")
     args[wrapper:wrapper] = bash('''
 out=$1
@@ -238,25 +325,27 @@ shift
 exec "$@" > "$out.$OMPI_COMM_WORLD_LOCAL_RANK"
 ''', path)
     raw = run.cmd(h, file+".log", bash('''
+[[ -x "$2/microbenchmarks/gemm_tests.sh" ]] || exit 77
 mkdir -p -- "$(dirname "$1")"
 cd "$2"
 out=$1
-shift 2
+n_gpu=$3
+shift 3
 rc=0
 "$@" || rc=$?
-for g in 0 1 2 3; do
+for ((g=0; g<n_gpu; g++)); do
     echo "===== GPU $g ====="
     if [[ -s "$out.$g" ]]; then cat "$out.$g"; else rc=1; fi
 done
 exit "$rc"
-''', path, run.hpc, *args), limit=1800)
+''', path, run.hpc, str(g_cnt), *args), limit=1800, allow_skip=True)
     if not raw:
         return
     def summary(t):
         if re.search(r"\b(failed|incorrect|mismatch)\b|(?:errors?|drops?)\s*[:=]\s*[1-9]", t+"\n"+raw, re.I):
             return "FAIL", "GEMM 错误或掉速"
         blocks = t.split("===== GPU ")[1:]
-        if len(blocks) != 4:
+        if len(blocks) != g_cnt:
             return "INCOMPLETE", "缺少逐卡摘要"
         for g, block in enumerate(blocks):
             info = block.partition("\n")[2].strip()
@@ -267,15 +356,18 @@ exit "$rc"
                 found = re.search(r"\bmean\b[^\d\n]*("+ck.NUM+r")", info, re.I)
                 if not found:
                     return "INCOMPLETE", "未识别平均算力"
-                values[f"{h}/GPU{g}"] = ck.number(found[1], True)
-        return "PASS", "4 卡 GEMM 结果见摘要"
+                val = ck.number(found[1], True)
+                values[f"{h}/GPU{g}"] = val
+                run.metric("06_gpu_compute", h, f"GPU{g}", "fp64emu2_mean", val, "GFLOP/s")
+        return "PASS", f"{g_cnt} 卡 GEMM 结果见摘要"
     run.cmd(h, file+"_summary.log", bash('''
 cd "$1"
 out=$2
-shift 2
+n_gpu=$3
+shift 3
 for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_results.sh ./gemm_parse_results.sh; do
     if [[ -x $parser ]]; then
-        for g in 0 1 2 3; do
+        for ((g=0; g<n_gpu; g++)); do
             echo "===== GPU $g ====="
             "$parser" "$@" "$out.$g"
         done
@@ -283,52 +375,137 @@ for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_re
     fi
 done
 exit 127
-''', run.hpc, path, *(["--correctness"] if mode == "check" else ["--stats", "--drops"])), summary)
+''', run.hpc, path, str(g_cnt),
+            *(["--correctness"] if mode == "check" else ["--stats", "--drops"])), summary)
 
 
-def spread(run, label, values, count):
+def spread(run, label, values, count, median_ratio=None):
     if len(values) != count:
         run.add(HEAD, label, ("INCOMPLETE", f"可用测量 {len(values)}/{count}"))
         return
-    mean = statistics.mean(values.values())
-    deviation = (max(values.values())-min(values.values()))*100/mean
-    run.add(HEAD, label, ck.verdict(deviation <= run.site["spread_percent"],
-            f"均值 {mean:.2f}，极差/均值 {deviation:.2f}%（限值 {run.site['spread_percent']}%），"
-            f"最低 {min(values, key=values.get)}"))
+    vals = list(values.values())
+    mean = statistics.mean(vals)
+    med = statistics.median(vals)
+    min_key = min(values, key=values.get)
+    min_val = values[min_key]
+    deviation = (max(vals)-min_val)*100/mean
+    ratio = min_val / med if med > 0 else 0.0
+    ok = deviation <= run.site["spread_percent"]
+    ratio_note = ""
+    if median_ratio is not None:
+        ok = ok and (ratio >= median_ratio)
+        ratio_note = f"，最低/中位 {ratio*100:.2f}%（下限 {median_ratio*100:.0f}%）"
+    run.add(HEAD, label, ck.verdict(
+        ok, f"均值 {mean:.2f}，中位 {med:.2f}，极差/均值 {deviation:.2f}%（限值 {run.site['spread_percent']}%）"
+            f"{ratio_note}，最低 {min_key}"))
 
 
 def gpu(run):
+    g_cnt = run.gpus_per_tray
     run.parallel("DCGM Level 1", lambda h: diag(run, h, "1", "gpu_diag_r1.json"))
     fp64 = {}
     for mode in ("check", "perf"):
         run.parallel("GEMM fp64emu2 "+mode, lambda h: gemm(run, h, mode, fp64))
-    spread(run, "fp64emu2", fp64, 72)
+    if fp64:
+        spread(run, "fp64emu2", fp64, run.total_gpus, run.site["median_ratio_gpu"])
+
+    rounds = run.site["gemm_rounds"]
+    gemm_helper = str(run.script_dir / "tools" / "gpu_gemm_bench.py")
     for label, dtype in (("bf16", "bf16"), ("fp8", "fe4m3"), ("fp4", "fe2m1")):
         values = {}
         def benchmark(h):
             uuids = {int(row[0]): row[1] for row in csv.reader(
                 stored(run, h, "inventory.csv").splitlines(), skipinitialspace=True)}
-            for g in range(4):
+            for g in range(g_cnt):
                 operation = "block_scaled_gemm" if label == "fp4" else "gemm"
-                args = ["env", f"CUDA_VISIBLE_DEVICES={uuids[g]}", run.site["cutlass_bin"],
-                        f"--operation={operation}", f"--A={dtype}", f"--B={dtype}",
-                        "--m=8192", "--n=8192", "--k=8192", "--verification-enabled=true",
-                        "--warmup-iterations=5", "--profiling-iterations=20"]
-                kernel = run.site["kernels"].get(label)
-                if kernel:
-                    args.append(f"--kernels={kernel}")
+                kernel = run.site["kernels"].get(label, "")
                 def score(t):
+                    t_strip = t.strip()
+                    if t_strip.startswith("{"):
+                        doc = json.loads(t_strip)
+                        if not doc.get("verified"):
+                            return "FAIL", "GEMM 数值校验失败"
+                        val = ck.number(doc["median_tflops"], positive=True)
+                        values[f"{h}/GPU{g}"] = val
+                        run.metric("06_gpu_compute", h, f"GPU{g}", f"{label}_median_tflops",
+                                   val, "TFLOP/s", note=f"rounds={doc.get('round_tflops')}")
+                        return ck.threshold(val, run.site["minima"].get(label), "TFLOP/s")
                     if re.search(r"Disposition:\s*(Failed|Incorrect)|Status:\s*(Error|Failed)", t, re.I):
                         return "FAIL", "CUTLASS 验证失败"
-                    value = ck.cutlass(t)
+                    per_round = []
+                    for chunk in t.split("===== ROUND ")[1:]:
+                        per_round.append(ck.cutlass(chunk))
+                    value = statistics.median(per_round) if per_round else ck.cutlass(t)
                     values[f"{h}/GPU{g}"] = value
+                    run.metric("06_gpu_compute", h, f"GPU{g}", f"{label}_median_tflops",
+                               round(value, 2), "TFLOP/s",
+                               note=f"rounds={[round(v, 2) for v in per_round]}")
                     return ck.threshold(value, run.site["minima"].get(label), "TFLOP/s")
-                run.cmd(h, f"{label}_gpu{g}.log", args, score, 1800)
-        run.parallel(f"CUTLASS {label} 逐卡计算", benchmark)
-        spread(run, label, values, 72)
-    for label, names in (("HBM", ["device_local_copy_sm"]), ("C2C", C2C)):
-        run.parallel(label, lambda h: run.cmd(h, label+".json", ["nvbandwidth", "--format", "json",
-                      "-t", *names], lambda t: ck.bandwidth(t, names, 4), 1800))
+                run.cmd(h, f"{label}_gpu{g}.log", bash('''
+uuid=$1; cbin=$2; op=$3; dt=$4; kernel=$5; rounds=$6; helper=$7; label=$8
+export CUDA_VISIBLE_DEVICES="$uuid"
+if command -v "$cbin" >/dev/null 2>&1; then
+    extra=()
+    [[ -n "$kernel" ]] && extra+=("--kernels=$kernel")
+    for ((r=1; r<=rounds; r++)); do
+        echo "===== ROUND $r ====="
+        "$cbin" --operation="$op" --A="$dt" --B="$dt" \
+            --m=8192 --n=8192 --k=8192 --verification-enabled=true \
+            --warmup-iterations=5 --profiling-iterations=20 "${extra[@]}"
+    done
+elif [[ -f "$helper" ]]; then
+    exec python3 "$helper" --dtype "$label" --rounds "$rounds"
+else
+    exit 77
+fi
+''', uuids[g], run.site["cutlass_bin"], operation, dtype, kernel, str(rounds),
+                        gemm_helper, label), score, 1800, allow_skip=True)
+        run.parallel(f"稠密 GEMM {label}（{rounds} 轮中位数）", benchmark)
+        if values:
+            spread(run, label, values, run.total_gpus, run.site["median_ratio_gpu"])
+
+    # HBM (required copy_sm + optional read_sm/write_sm/copy_tma) & C2C
+    hbm_values = {}
+    def run_hbm(h):
+        raw = run.cmd(h, "HBM.json", ["nvbandwidth", "--format", "json", "-t", "device_local_copy_sm"],
+                      lambda t: ck.bandwidth(t, ["device_local_copy_sm"], g_cnt,
+                                             run.site["minima"].get("hbm"),
+                                             run.site["median_ratio_gpu"]),
+                      1800, allow_skip=True)
+        if raw:
+            per_g = ck.bandwidth_per_gpu(raw, "device_local_copy_sm", g_cnt)
+            for gid, st in per_g.items():
+                tb_s = round(st["value"] / 1000.0, 4)
+                hbm_values[f"{h}/GPU{gid}"] = st["value"]
+                run.metric("06_gpu_compute", h, f"GPU{gid}", "hbm_copy_sm_gbs", st["value"], "GB/s")
+                run.metric("06_gpu_compute", h, f"GPU{gid}", "hbm_copy_sm_tbs", tb_s, "TB/s")
+        run.cmd(h, "HBM_detail.json", ["nvbandwidth", "--format", "json", "-t", *HBM_EXTRA],
+                lambda t: ck.bandwidth(t, HBM_EXTRA, g_cnt), 1800, optional=True, allow_skip=True)
+    run.parallel("HBM 显存带宽", run_hbm)
+    if hbm_values:
+        spread(run, "HBM", hbm_values, run.total_gpus, run.site["median_ratio_gpu"])
+
+    def run_c2c(h):
+        raw = run.cmd(h, "C2C.json", ["nvbandwidth", "--format", "json", "-t", *C2C],
+                      lambda t: ck.bandwidth(t, C2C, g_cnt), 1800, allow_skip=True)
+        if raw:
+            for name, mkey in (("host_to_device_memcpy_ce", "c2c_h2d_gbs"),
+                               ("device_to_host_memcpy_ce", "c2c_d2h_gbs")):
+                for gid, st in ck.bandwidth_per_gpu(raw, name, g_cnt).items():
+                    run.metric("04_comm_interconnect", h, f"GPU{gid}", mkey, st["value"], "GB/s")
+    run.parallel("C2C / 主机互联带宽", run_c2c)
+
+    if run.site.get("cuda_samples_dir"):
+        def run_samples(h):
+            sdir = run.site["cuda_samples_dir"]
+            for sample in ("deviceQuery", "bandwidthTest", "p2pBandwidthLatencyTest"):
+                run.cmd(h, f"cuda_sample_{sample}.log",
+                        bash('[[ -x "$1/$2" ]] || exit 77; exec "$1/$2"', sdir, sample),
+                        lambda t: ck.verdict("FAIL" not in t.upper() and "ERROR" not in t.upper(),
+                                             "CUDA Sample 通过"),
+                        300, optional=True, allow_skip=True)
+        run.parallel("CUDA Samples 功能验证", run_samples)
+
     run.log("整柜 HPL-MxP")
     def hpl(t):
         if re.search(r"\bFAILED\b|residual.*fail", t, re.I):
@@ -336,30 +513,66 @@ def gpu(run):
         if not re.search(r"\bPASSED\b", t):
             return "INCOMPLETE", "未找到 PASSED"
         lines = [s.strip() for s in t.splitlines() if re.match(r"^\s*W\S*\s+\d+", s)]
+        if lines:
+            run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_summary", lines[-1])
         return "PASS", "残差通过 " + (lines[-1] if lines else "，算力见原日志")
-    run.cmd(HEAD, "gpu_72_hpl_mxp.log", mpi(run, "hpl-mxp.sh", [
-        "--nprow", "8", "--npcol", "9", "--nporder", "row", "--n", str(run.site["hpl_n"]),
-        "--nb", str(run.site["hpl_nb"]), "--sloppy-type", run.site["hpl_type"]], 72),
-        hpl, 10800, cwd=run.hpc)
+    run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp.log", mpi(run, "hpl-mxp.sh", [
+        "--nprow", str(run.site["hpl_nprow"]), "--npcol", str(run.site["hpl_npcol"]),
+        "--nporder", "row", "--n", str(run.site["hpl_n"]),
+        "--nb", str(run.site["hpl_nb"]), "--sloppy-type", run.site["hpl_type"]], run.total_gpus),
+        hpl, 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True)
     run.parallel("DCGM Level 4", lambda h: diag(run, h, "4", "gpu_diag_r4.json"))
 
 
 def comm(run):
-    run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"], lambda t: ck.imex(t, run.hosts))
-    run.parallel("单托盘 P2P", lambda h: run.cmd(h, "p2p.json", ["nvbandwidth", "--format",
-                 "json", "-t", *SUT], lambda t: ck.bandwidth(t, SUT, 4, run.site["sut_gbs"]), 1800))
+    g_cnt = run.gpus_per_tray
+    if run.trays > 1:
+        run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"], lambda t: ck.imex(t, run.hosts))
+    else:
+        run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"],
+                lambda t: ck.imex(t, run.hosts), optional=True, allow_skip=True)
+
+    def run_p2p(h):
+        raw = run.cmd(h, "p2p.json", ["nvbandwidth", "--format", "json", "-t", *SUT],
+                      lambda t: ck.bandwidth(t, SUT, g_cnt, run.site["sut_gbs"]),
+                      1800, allow_skip=True)
+        if raw:
+            for name in SUT:
+                for gid, st in ck.bandwidth_per_gpu(raw, name, g_cnt).items():
+                    run.metric("04_comm_interconnect", h, f"GPU{gid}", f"{name}_mean_gbs",
+                               st["mean"], "GB/s",
+                               note=f"peers={st['valid_peers']} min={st['min']} p5={st['p5']}")
+        run.cmd(h, "p2p_bidir.json", ["nvbandwidth", "--format", "json", "-t", *SUT_BIDIR],
+                lambda t: ck.bandwidth(t, SUT_BIDIR, g_cnt), 1800, optional=True, allow_skip=True)
+    run.parallel("单托盘 P2P", run_p2p)
+
     mndiag(run, "mnnvbandwidth", "comm_mndiag_mnnvbandwidth", "mnnvbandwidth.targetNumPairs=-1", 3600)
     if run.site["pair_debug"]:
         mndiag(run, "mnnvbandwidth", "pair_debug",
                "mnnvbandwidth.gpuPairs=all;mnnvbandwidth.time_to_run=43200", 43200)
-    for n in (4, *run.site["nccl_extra"], 72):
+
+    from acceptance import parse_size_bytes
+    max_size_str = run.site["nccl_max_size"]
+    max_bytes = parse_size_bytes(max_size_str)
+    scales = [g_cnt] if run.trays == 1 else [g_cnt, *run.site["nccl_extra"], run.total_gpus]
+    for n in scales:
         for op in ("allreduce", "allgather", "reduce_scatter", "alltoall"):
             args = mpi(run, "microbenchmarks/nccl_tests.sh", ["--op", op,
-                       "--test-params", "-b 8 -e 16G -f 2 -g 1 -c 1"], n)
-            def launch(h):
-                run.cmd(h, f"comm_nccl_{n}_{op}.log", args, lambda t: ck.nccl(t, n), 3600,
-                        cwd=run.hpc if h == HEAD else None)
-            if n == 4:
+                       "--test-params", f"-b 8 -e {max_size_str} -f 2 -g 1 -c 1"], n)
+            def launch(h, op=op, n=n, args=args):
+                raw = run.cmd(h, f"comm_nccl_{n}_{op}.log", args,
+                              lambda t: ck.nccl(t, n, max_bytes=max_bytes), 3600,
+                              cwd=run.hpc if (h == HEAD and os.path.isdir(run.hpc)) else None,
+                              allow_skip=True)
+                if raw:
+                    for row in ck.nccl_table(raw):
+                        for tag, target in (("1G", 2**30), ("2G", 2**31), ("4G", 2**32),
+                                            ("8G", 2**33), ("16G", 2**34)):
+                            if 0 <= target - row["size_bytes"] < n * 4:
+                                run.metric("07_collective_nccl", h, f"{n}GPU_{op}",
+                                           f"{tag}_oop_busbw", row["oop_busbw"], "GB/s",
+                                           note=f"time_us={row['oop_time_us']} ip_busbw={row['ip_busbw']} wrong={row['oop_wrong']}")
+            if n == g_cnt:
                 run.parallel("单托盘 NCCL "+op, launch)
             else:
                 run.log(f"{n} 卡 NCCL {op}")
@@ -370,8 +583,10 @@ def comm(run):
         if not re.search(r"(?m)^\s*\|?\s*\d+\s+[|\s]*\d+\.\d+", t):
             return "INCOMPLETE", "未识别延迟数据"
         return "PASS", "延迟曲线见日志"
-    run.cmd(HEAD, "comm_nvshmem_72_alltoall.log", mpi(run, "microbenchmarks/nvshmem_device_tests.sh",
-            ["--op", "alltoall", "--test-params", "-s 1024 -e 1048576"], 72), nvshmem, 1800, cwd=run.hpc)
+    run.cmd(HEAD, f"comm_nvshmem_{run.total_gpus}_alltoall.log",
+            mpi(run, "microbenchmarks/nvshmem_device_tests.sh",
+                ["--op", "alltoall", "--test-params", "-s 1024 -e 1048576"], run.total_gpus),
+            nvshmem, 1800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True)
     for suite in ("gpu-to-rack", "pairwise", "fabric-stress", "all-to-one", "multicast"):
         budget = run.site["loom_seconds"]
         mndiag(run, "nvloom", "nvloom_"+suite,

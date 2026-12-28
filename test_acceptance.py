@@ -101,6 +101,61 @@ class Checks(unittest.TestCase):
         self.assertEqual(ck.dcgm(json.dumps(doc), "4")[0], "INCOMPLETE")
         doc["test_categories"][0]["tests"][0]["results"].pop()
         self.assertEqual(ck.dcgm(json.dumps(doc), "1")[0], "INCOMPLETE")
+        # DCGM 4.8 wraps results under top-level "DCGM Diagnostic"
+        wrapped = {"DCGM Diagnostic": {"test_categories": [{"tests": [
+            {"name": "software", "test_summary": {"status": "Pass"},
+             "results": [{"entity_group": "GPU", "entity_group_id": 1, "entity_id": i, "status": "Pass"}
+                         for i in range(4)]}]}]}}
+        self.assertEqual(ck.dcgm(json.dumps(wrapped), "1")[0], "PASS")
+
+    def test_blackwell_xml_aer_ras_and_metrics(self):
+        card = (
+            "<gpu id='0000:01:00.0'><uuid>GPU-1111</uuid>"
+            "<fabric><state>Completed</state><status>Success</status>"
+            "<health><summary>Healthy</summary></health></fabric>"
+            "<ecc_errors><volatile><sram_uncorrectable_parity>0</sram_uncorrectable_parity>"
+            "<sram_uncorrectable_secded>0</sram_uncorrectable_secded>"
+            "<dram_uncorrectable>0</dram_uncorrectable></volatile>"
+            "<aggregate><sram_uncorrectable_parity>0</sram_uncorrectable_parity>"
+            "<sram_uncorrectable_secded>0</sram_uncorrectable_secded>"
+            "<dram_uncorrectable>2</dram_uncorrectable></aggregate>"
+            "<channel_repair_pending>No</channel_repair_pending>"
+            "<tpc_repair_pending>No</tpc_repair_pending>"
+            "<unrepairable_memory>No</unrepairable_memory></ecc_errors>"
+            "<remapped_rows><remapped_row_unc>0</remapped_row_unc>"
+            "<remapped_row_pending>No</remapped_row_pending>"
+            "<remapped_row_failure>No</remapped_row_failure></remapped_rows></gpu>"
+        )
+        xml = "<nvidia_smi_log>" + card * 4 + "</nvidia_smi_log>"
+        self.assertEqual(ck.gpu_xml(xml, fabric=True)[0], "PASS")
+        self.assertEqual(ck.gpu_xml(xml, fabric=False, prev_text=xml)[0], "PASS")
+        # Aggregate UE growth post-test must fail
+        xml_post = xml.replace("<dram_uncorrectable>2</dram_uncorrectable>",
+                               "<dram_uncorrectable>3</dram_uncorrectable>", 1)
+        self.assertEqual(ck.gpu_xml(xml_post, fabric=False, prev_text=xml)[0], "FAIL")
+        # Remapping pending must fail
+        xml_pend = xml.replace("<remapped_row_pending>No</remapped_row_pending>",
+                               "<remapped_row_pending>Yes</remapped_row_pending>", 1)
+        self.assertEqual(ck.gpu_xml(xml_pend, fabric=False)[0], "FAIL")
+        # PCIe AER & RAS dmesg delta
+        pre = "[1.0] kernel ready\n"
+        self.assertEqual(ck.pcie_aer(pre, pre)[0], "PASS")
+        self.assertEqual(ck.pcie_aer(pre, pre + "[2.0] pcieport: PCIe Bus Error: severity=Uncorrected\n")[0], "FAIL")
+        self.assertEqual(ck.ras_errors(pre, pre + "[2.0] EDAC MC0: 1 UE memory read error\n")[0], "FAIL")
+        # Per-GPU bandwidth & p5 & slow-card median ratio
+        mat = matrix(["device_to_device_memcpy_write_ce"], 4, 810)
+        per_g = ck.bandwidth_per_gpu(mat, "device_to_device_memcpy_write_ce", 4)
+        self.assertEqual(per_g[0]["valid_peers"], 3)
+        self.assertEqual(per_g[0]["p5"], 810.0)
+        # NCCL table extraction
+        rows = ck.nccl_table(nccl_log())
+        self.assertTrue(any(r["size_bytes"] == 2**33 and r["oop_busbw"] == 770.0 for r in rows))
+        # Read-only fio (Sheet 10 M.2 system disk)
+        ro_doc = json.dumps({"jobs": [
+            {"jobname": n, "error": 0, "read": {"iops": 200000, "bw_bytes": 6500000000,
+             "clat_ns": {"mean": 15000, "percentile": {"99.000000": 45000}}}}
+            for n in ("read", "randread")]})
+        self.assertEqual(extras.fio_result(ro_doc, {}, allow_write=False)[0], "PASS")
 
     def test_counter_deltas(self):
         s = nvlink_data()
@@ -267,19 +322,34 @@ class Rack(unittest.TestCase):
                         "</ecc_errors><remapped_rows><remapping_failure>No</remapping_failure></remapped_rows></gpu>")
                 return 0, "<nvidia_smi_log>"+card*4+"</nvidia_smi_log>"
             if cmd == "bash":
-                if "diag" in args:
+                joined = " ".join(args)
+                if "dcgmi diag" in joined:
                     names = ["software"]
-                    if "4" in args:
+                    if " 4 " in f" {joined} ":
                         names += ["memory","pcie","diagnostic","memory_bandwidth","targeted_stress",
                                   "targeted_power","memtest","pulse_test","nvbandwidth"]
-                    if "targeted_power" in args:
+                    if "targeted_power" in joined:
                         names.append("targeted_power")
                     rows = [dict(entity_group_id=1,entity_id=g,status="Pass") for g in range(4)]
                     tests = [dict(name=n,test_summary={"status":"Pass"},results=rows) for n in names]
-                    return 0,json.dumps({"test_categories":[{"tests":tests}]})
+                    return 0,json.dumps({"DCGM Diagnostic":{"test_categories":[{"tests":tests}]}})
+                if "cutlass_profiler" in joined:
+                    return 0,"===== ROUND 1 =====\nProblem ID: 1\nDisposition: Passed\nMath: 1440000 GFLOP/s\n"
+                if "cpu_fma_fp64" in joined:
+                    return 0,"elapsed_s=5.0000 total_flops=2.6e11 fp64_fma_gops=52.100 checksum=1.0\n"
+                if "numactl --cpunodebind" in joined:
+                    return 0,"Copy: 400000\nScale: 400000\nAdd: 400000\nTriad: 380000\nSolution Validates\n"
+                if "edac" in joined:
+                    return 0,"NO_EDAC\n"
+                if "current_link_speed" in joined:
+                    return 0,"nvme0 | 32.0 GT/s PCIe | x4 | NVMe\n"
+                if "/sys/class/infiniband" in joined:
+                    return 0,"mlx5_0:1 | rate=400 Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=0\n"
                 if "--correctness" in args or "--drops" in args:
                     return 0,"".join(f"===== GPU {i} =====\n" + (
                         "0 errors\n" if "--correctness" in args else "Mean: 48000\n") for i in range(4))
+                if "tar -czf" in joined:
+                    return 77,""
                 return 0,"rank 0 GEMM\n"
             if cmd == "nvbandwidth":
                 names = args[args.index("-t")+1:]
@@ -299,7 +369,7 @@ class Rack(unittest.TestCase):
                 return 0, "stress-ng: metrc: [1] cpu 500 300.0 60 0.0 1000\nsuccessful run completed\n"
             if cmd == "env":
                 return 0, "Copy: 400\nScale: 500\nAdd: 500\nTriad: 400\nSolution Validates\n"
-            if cmd in ("numactl", "ip", "rdma", "lspci", "findmnt"):
+            if cmd in ("numactl", "ip", "rdma", "lspci", "findmnt", "ibstat"):
                 return 0,"data\n"
             if cmd == "nvme":
                 return 0,'{"critical_warning":0,"media_errors":0}\n'
@@ -352,10 +422,13 @@ class Rack(unittest.TestCase):
         original = self.reply
         def reply(h, args):
             if args[0]=="bash":
-                if "targeted_power" in args:
+                joined = " ".join(args)
+                if "targeted_power" in joined:
                     rows = [dict(entity_group_id=1,entity_id=g,status="Pass") for g in range(4)]
                     test = dict(name="targeted_power",test_summary={"status":"Pass"},results=rows)
-                    return 0,json.dumps({"test_categories":[{"tests":[test]}]})
+                    return 0,json.dumps({"DCGM Diagnostic":{"test_categories":[{"tests":[test]}]}})
+                if "thermal_zone" in joined:
+                    return 0,"soc_thermal temp_c=45.0\n"
                 return 77,""
             if args[0]=="nvidia-smi" and "limit" in args[1]:
                 return 0,"".join(f"{g},1400,1400\n" for g in range(4))
@@ -425,8 +498,18 @@ class Rack(unittest.TestCase):
         self.assertEqual(run.records[-1]["status"],"ERROR")
         self.assertEqual(json.loads((run.head/"test.json").read_text()),{})
         self.assertIn("bad",(run.head/"test.json.stderr").read_text())
+        # allow_skip turns exit 77 and permission denied into SKIP
+        run.cmd(runner.HEAD, "skip77.log", [sys.executable, "-c",
+                "import sys;print('unsupported',file=sys.stderr);sys.exit(77)"], allow_skip=True)
+        self.assertEqual(run.records[-1]["status"],"SKIP")
+        run.cmd(runner.HEAD, "skipperm.log", [sys.executable, "-c",
+                "import sys;print('dmesg: Operation not permitted',file=sys.stderr);sys.exit(1)"],
+                allow_skip=True)
+        self.assertEqual(run.records[-1]["status"],"SKIP")
         run.cancel.set()
         self.assertEqual(run.archive(),130)
+        self.assertTrue((run.root/"checklist_metrics.csv").exists())
+        self.assertIn("[SKIP 汇总", (run.root/"summary.txt").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
