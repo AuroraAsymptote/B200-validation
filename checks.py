@@ -49,33 +49,52 @@ def threshold(value, minimum, unit):
                    f"{value:.3f} {unit}" + (f" 下限 {minimum}" if minimum else "（仅记录）"))
 
 
-def inventory(text):
+def percentile(values, pct):
+    if not values:
+        raise ValueError("空序列无法计算分位数")
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return ordered[lo]
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
+def inventory(text, gpus_per_tray=4, min_mem_mib=260000, name_regex=r"\bG?B300\b", min_driver=580):
+    expected = set(range(gpus_per_tray))
     rows = list(csv.reader(text.splitlines(), skipinitialspace=True))
-    if len(rows) != 4 or {int(r[0]) for r in rows} != GPUS:
-        return "INCOMPLETE", f"发现 {len(rows)}/4 卡或编号异常"
-    if len({r[1] for r in rows}) != 4 or any(not r[1].startswith("GPU-") for r in rows):
+    if len(rows) != gpus_per_tray or {int(r[0]) for r in rows} != expected:
+        return "INCOMPLETE", f"发现 {len(rows)}/{gpus_per_tray} 卡或编号异常"
+    if len({r[1] for r in rows}) != gpus_per_tray or any(not r[1].startswith("GPU-") for r in rows):
         return "INCOMPLETE", "GPU UUID 缺失或重复"
     versions = {r[4] for r in rows}
-    ok = all(re.search(r"\bG?B300\b", r[2], re.I) and number(r[3]) >= 260000
-             and int(r[4].split(".")[0]) >= 580 for r in rows)
-    return verdict(ok and len(versions) == 1, f"4 GPU，{rows[0][2]}，驱动 {sorted(versions)}")
+    ok = all(re.search(name_regex, r[2], re.I) and number(r[3]) >= min_mem_mib
+             and int(r[4].split(".")[0]) >= min_driver for r in rows)
+    return verdict(ok and len(versions) == 1,
+                   f"{gpus_per_tray} GPU，{rows[0][2]}，显存 {rows[0][3]} MiB，驱动 {sorted(versions)}")
 
 
 def idle(text):
     return verdict(not text.strip(), "计算进程占用或无法确认空闲" if text.strip() else "无计算进程")
 
 
-def dcgm(text, test, hosts=None):
+def dcgm(text, test, hosts=None, gpus_per_tray=4):
+    expected_gpus = set(range(gpus_per_tray))
     doc = json.loads(text)
-    if doc.get("runtime_error"):
-        return "ERROR", str(doc["runtime_error"])
-    if doc.get("global_errors"):
-        return "FAIL", str(doc["global_errors"])[:400]
-    tests = [t for cat in doc["test_categories"] for t in cat["tests"]]
+    root = doc.get("DCGM Diagnostic") or doc.get("DCGM GPU Diagnostic") or doc
+    if doc.get("runtime_error") or root.get("runtime_error"):
+        return "ERROR", str(doc.get("runtime_error") or root.get("runtime_error"))
+    if doc.get("global_errors") or root.get("global_errors"):
+        return "FAIL", str(doc.get("global_errors") or root.get("global_errors"))[:400]
+    tests = [t for cat in root["test_categories"] for t in cat["tests"]]
     if not tests:
         return "INCOMPLETE", "缺少诊断结果"
     issues = []
     names = set()
+    fail_skip_counts = Counter()
     for t in tests:
         name = str(t["name"]).lower().replace(" ", "_")
         names.add(name)
@@ -84,7 +103,10 @@ def dcgm(text, test, hosts=None):
             if state in ("pass", "passed") and not row.get("warnings"):
                 continue
             code = {"fail": "FAIL", "failed": "FAIL", "error": "ERROR",
-                    "skip": "SKIP", "skipped": "SKIP", "not run": "SKIP"}.get(state, "INCOMPLETE")
+                    "skip": "SKIP", "skipped": "SKIP", "not run": "SKIP",
+                    "warn": "INCOMPLETE"}.get(state, "INCOMPLETE")
+            if row.get("entity_id") is not None and code in ("FAIL", "SKIP", "ERROR"):
+                fail_skip_counts[row.get("entity_id")] += 1
             issues.append((code, f"{name} host={row.get('host_id','-')} "
                            f"gpu={row.get('entity_id','-')} {state} {row.get('warnings','')}"))
     if issues:
@@ -94,70 +116,169 @@ def dcgm(text, test, hosts=None):
         return str(row.get("entity_group", "")).lower() == "gpu" or row.get("entity_group_id") == 1
 
     if hosts:
-        nodes = doc["hosts"]
+        nodes = root["hosts"]
         ids = {node["host_id"] for node in nodes}
-        if (doc["metadata"]["num_hosts"] != len(hosts) or len(ids) != len(hosts)
+        if (root["metadata"]["num_hosts"] != len(hosts) or len(ids) != len(hosts)
                 or len(nodes) != len(hosts) or {n["hostname"] for n in nodes} != set(hosts)):
             return "INCOMPLETE", "mndiag 主机列表与本次清单不一致"
-        if any({int(e["entity_id"]) for e in n["entities"] if gpu(e)} != GPUS for n in nodes):
+        if any({int(e["entity_id"]) for e in n["entities"] if gpu(e)} != expected_gpus for n in nodes):
             return "INCOMPLETE", "mndiag 每托盘 GPU 清单不完整"
         if names != {test}:
             return "INCOMPLETE", f"非预期插件 {names}"
         for t in tests:
             actual = [(r["host_id"], int(r["entity_id"])) for r in t.get("results", []) if gpu(r)]
-            if len(actual) != len(ids) * 4 or set(actual) != {(i, g) for i in ids for g in GPUS}:
-                return "INCOMPLETE", f"{test} 逐卡结果缺失或重复，唯一项 {len(set(actual))}/{len(ids)*4}"
-        return "PASS", f"{test} 已核对 {len(ids)} 托盘 {len(ids)*4} 卡"
+            if (len(actual) != len(ids) * gpus_per_tray
+                    or set(actual) != {(i, g) for i in ids for g in expected_gpus}):
+                return "INCOMPLETE", (f"{test} 逐卡结果缺失或重复，"
+                                      f"唯一项 {len(set(actual))}/{len(ids)*gpus_per_tray}")
+        return "PASS", f"{test} 已核对 {len(ids)} 托盘 {len(ids)*gpus_per_tray} 卡"
     required = {"1": {"software"},
                 "4": {"memory", "pcie", "diagnostic", "memory_bandwidth", "targeted_stress",
                       "targeted_power", "memtest", "pulse_test", "nvbandwidth"}}.get(test, {test})
     if required - names:
         return "INCOMPLETE", f"缺少插件 {sorted(required - names)}"
-    entities = {int(e["entity_id"]) for group in doc.get("entity_groups", []) if gpu(group)
+    entities = {int(e["entity_id"]) for group in root.get("entity_groups", []) if gpu(group)
                 for e in group["entities"]}
     for t in tests:
         results = {int(r["entity_id"]) for r in t.get("results", []) if gpu(r)}
         if t["name"].lower() == "software":
             results = results or entities
-        if results != GPUS:
+        if results != expected_gpus:
             return "INCOMPLETE", f"{t['name']} 逐卡覆盖不全 {sorted(results)}"
-    return "PASS", f"4 卡 {', '.join(sorted(names))}"
+    return "PASS", f"{gpus_per_tray} 卡 {', '.join(sorted(names))}"
 
 
-def gpu_xml(text, fabric=False):
+def _int_or_none(value):
+    if value is None:
+        return None
+    text = value.strip()
+    if not text or text.upper() == "N/A":
+        return None
+    return int(text)
+
+
+def _sum_ecc_section(card, section):
+    """Parse both R580+ Blackwell split ECC tags and legacy <uncorrectable><total>."""
+    legacy = _int_or_none(card.findtext(f"ecc_errors/{section}/uncorrectable/total"))
+    if legacy is not None:
+        return legacy
+    parts = [
+        _int_or_none(card.findtext(f"ecc_errors/{section}/sram_uncorrectable_parity")),
+        _int_or_none(card.findtext(f"ecc_errors/{section}/sram_uncorrectable_secded")),
+        _int_or_none(card.findtext(f"ecc_errors/{section}/dram_uncorrectable")),
+    ]
+    valid = [p for p in parts if p is not None]
+    return sum(valid) if valid else None
+
+
+def gpu_xml_metrics(text):
     cards = ET.fromstring(text).findall("./gpu")
-    if len(cards) != 4:
-        return "INCOMPLETE", f"XML 只有 {len(cards)} 卡"
+    rows = []
+    for idx, card in enumerate(cards):
+        fb_state = card.findtext("gpu_fabric/state") or card.findtext("fabric/state")
+        fb_status = card.findtext("gpu_fabric/status") or card.findtext("fabric/status")
+        fb_health = card.findtext("fabric/health/summary") or card.findtext("gpu_fabric/health/summary")
+        cluster_uuid = card.findtext("fabric/clusterUuid") or card.findtext("gpu_fabric/clusterUuid")
+        vol_ue = _sum_ecc_section(card, "volatile")
+        agg_ue = _sum_ecc_section(card, "aggregate")
+        remap_fail = (card.findtext("remapped_rows/remapped_row_failure")
+                      or card.findtext("remapped_rows/remapping_failure"))
+        remap_pend = (card.findtext("remapped_rows/remapped_row_pending")
+                      or card.findtext("remapped_rows/remapping_pending"))
+        remap_unc = _int_or_none(card.findtext("remapped_rows/remapped_row_unc"))
+        unrep = card.findtext("ecc_errors/unrepairable_memory")
+        ch_pend = card.findtext("ecc_errors/channel_repair_pending")
+        tpc_pend = card.findtext("ecc_errors/tpc_repair_pending")
+        rows.append({
+            "index": idx,
+            "id": card.get("id") or str(idx),
+            "uuid": (card.findtext("uuid") or "").strip(),
+            "fabric_state": fb_state,
+            "fabric_status": fb_status,
+            "fabric_health": fb_health,
+            "cluster_uuid": cluster_uuid,
+            "vol_ue": vol_ue,
+            "agg_ue": agg_ue,
+            "remap_failure": remap_fail,
+            "remap_pending": remap_pend,
+            "remap_unc": remap_unc,
+            "unrepairable_memory": unrep,
+            "channel_repair_pending": ch_pend,
+            "tpc_repair_pending": tpc_pend,
+        })
+    return rows
+
+
+def gpu_xml(text, fabric=False, gpus_per_tray=4, prev_text=None):
+    rows = gpu_xml_metrics(text)
+    if len(rows) != gpus_per_tray:
+        return "INCOMPLETE", f"XML 只有 {len(rows)}/{gpus_per_tray} 卡"
+    prev_rows = gpu_xml_metrics(prev_text) if prev_text else None
+    if prev_rows and len(prev_rows) != gpus_per_tray:
+        prev_rows = None
     bad = []
-    for card in cards:
+    agg_ue_max = 0
+    for idx, row in enumerate(rows):
         if fabric:
-            values = (card.findtext("gpu_fabric/state") or card.findtext("fabric/state"),
-                      card.findtext("gpu_fabric/status") or card.findtext("fabric/status"))
-            if None in values:
+            if row["fabric_state"] is None or row["fabric_status"] is None:
                 return "INCOMPLETE", "没有 Fabric 状态"
-            ok = values == ("Completed", "Success")
+            health_ok = row["fabric_health"] in (None, "", "N/A", "Healthy")
+            ok = (row["fabric_state"] == "Completed"
+                  and row["fabric_status"] == "Success" and health_ok)
         else:
-            unc = card.findtext("ecc_errors/volatile/uncorrectable/total")
-            failure = card.findtext("remapped_rows/remapping_failure")
-            if failure not in ("Yes", "No"):
-                return "INCOMPLETE", "缺少行重映射状态"
-            ok = int(unc) == 0 and failure == "No"
+            if row["remap_failure"] not in ("Yes", "No") or row["vol_ue"] is None:
+                return "INCOMPLETE", "缺少 ECC 或行重映射状态"
+            ok = (row["vol_ue"] == 0
+                  and row["remap_failure"] == "No"
+                  and row["remap_pending"] in (None, "No", "N/A")
+                  and row["unrepairable_memory"] in (None, "No", "N/A")
+                  and row["channel_repair_pending"] in (None, "No", "N/A")
+                  and row["tpc_repair_pending"] in (None, "No", "N/A"))
+            if row["agg_ue"] is not None:
+                agg_ue_max = max(agg_ue_max, row["agg_ue"])
+                if prev_rows and prev_rows[idx]["agg_ue"] is not None and row["agg_ue"] > prev_rows[idx]["agg_ue"]:
+                    ok = False
+            if (prev_rows and row["remap_unc"] is not None and prev_rows[idx]["remap_unc"] is not None
+                    and row["remap_unc"] > prev_rows[idx]["remap_unc"]):
+                ok = False
         if not ok:
-            bad.append(card.get("id"))
-    return verdict(not bad, f"异常 GPU {bad}" if bad else ("Fabric 就绪" if fabric else "ECC/行重映射正常"))
+            bad.append(row["id"])
+    if bad:
+        return "FAIL", f"异常 GPU {bad}"
+    if fabric:
+        return "PASS", f"{gpus_per_tray} 卡 Fabric 就绪"
+    return "PASS", f"{gpus_per_tray} 卡 ECC/行重映射正常（历史聚合 UE 最大 {agg_ue_max}）"
 
 
-def xid(before, after):
+def _dmesg_delta(before, after, pattern, label):
     if not before.strip() or not after.strip():
         return "INCOMPLETE", "内核日志不完整"
     def events(text):
-        return Counter(s for s in text.splitlines() if re.search(r"NVRM:\s*Xid", s, re.I))
+        return Counter(s for s in text.splitlines() if re.search(pattern, s, re.I))
     new = list((events(after) - events(before)).elements())
     if new:
-        return "FAIL", f"新增 Xid {len(new)} 条 {new[0][:170]}"
+        return "FAIL", f"新增 {label} {len(new)} 条 {new[0][:170]}"
     if before.splitlines()[-1] not in after.splitlines():
-        return "INCOMPLETE", "内核日志已滚动，无法排除遗漏 Xid"
-    return "PASS", "无新增 Xid"
+        return "INCOMPLETE", f"内核日志已滚动，无法排除遗漏 {label}"
+    return "PASS", f"无新增 {label}"
+
+
+def xid(before, after):
+    return _dmesg_delta(before, after, r"NVRM:\s*Xid", "Xid")
+
+
+def pcie_aer(before, after):
+    return _dmesg_delta(
+        before, after,
+        r"(?:PCIe Bus Error:.*severity=Uncorrected|AER:.*(?:Uncorrected|Fatal))",
+        "严重 PCIe AER")
+
+
+def ras_errors(before, after):
+    return _dmesg_delta(
+        before, after,
+        r"Hardware Error|EDAC.*(?:\bUE\b|uncorrect|error)|Out of memory|\bmce:\s*\[Hardware Error\]",
+        "内核硬件/内存错误")
 
 
 def imex(text, hosts):
@@ -185,7 +306,8 @@ def link_lines(text):
             yield (gpu, link), line.strip()
 
 
-def links(text):
+def links(text, gpus_per_tray=4, links_per_gpu=18):
+    expected = {(i, j) for i in range(gpus_per_tray) for j in range(links_per_gpu)}
     seen = set()
     for pair, line in link_lines(text):
         if not line:
@@ -197,16 +319,20 @@ def links(text):
             if number(rate[1]) < 49.9:
                 return "FAIL", f"链路降速 {pair} {line}"
             seen.add(pair)
-    if seen != LINKS:
-        return "INCOMPLETE", f"识别 {len(seen)}/72 链路"
-    return "PASS", "72 条链路正常"
+    if seen != expected:
+        return "INCOMPLETE", f"识别 {len(seen)}/{len(expected)} 链路"
+    return "PASS", f"{len(expected)} 条链路正常"
 
 
-def counters(before, after):
+def counters(before, after, gpus_per_tray=4, links_per_gpu=18):
+    expected_links = {(i, j) for i in range(gpus_per_tray) for j in range(links_per_gpu)}
     fields = {"effective errors", "effective ber", "symbol ber", "link integrity errors",
               "link recovery failed", "rx errors", "tx discards"}
+    extra_err_fields = {"malformed packet errors", "buffer overrun errors",
+                        "rx remote errors", "rx general errors", "total link recovery"}
     def parse(text):
         vals = {}
+        extra = {}
         for pair, line in link_lines(text):
             key, _, value = line.lower().rpartition(":")
             key = " ".join(key.split()).removeprefix("local ").removesuffix(" events")
@@ -214,26 +340,55 @@ def counters(before, after):
                 val = number(value) if key.endswith("ber") else int(value)
                 if val >= 0:
                     vals[pair, key] = val
-        return vals
-    first, last = parse(before), parse(after)
+            elif key in extra_err_fields and re.fullmatch(r"\d+", value.strip()):
+                extra[pair, key] = int(value)
+        return vals, extra
+    first, first_ex = parse(before)
+    last, last_ex = parse(after)
     inc = [k for k in first.keys() & last.keys() if not k[1].endswith("ber") and last[k] > first[k]]
+    inc += [k for k in first_ex.keys() & last_ex.keys() if last_ex[k] > first_ex[k]]
     if inc:
         return "FAIL", f"误码或恢复失败计数增长 {inc[:6]}"
-    if set(first) != {(pair, key) for pair in LINKS for key in fields} or set(first) != set(last):
-        return "INCOMPLETE", f"NVLink 5 字段缺失或不支持，测前/后 {len(first)}/{len(last)}，各需 {72*len(fields)}"
+    total_expected = len(expected_links) * len(fields)
+    if set(first) != {(pair, key) for pair in expected_links for key in fields} or set(first) != set(last):
+        return "INCOMPLETE", (f"NVLink 5 字段缺失或不支持，测前/后 {len(first)}/{len(last)}，"
+                              f"各需 {total_expected}")
     if any(last[k] < v for k, v in first.items() if not k[1].endswith("ber")):
         return "INCOMPLETE", "计数器回退"
     return "PASS", "误码计数无增量，测后 " + "，".join(
-        f"{key} 最大 {max(last[p, key] for p in LINKS):g}" for key in ("effective ber", "symbol ber"))
+        f"{key} 最大 {max(last[p, key] for p in expected_links):g}"
+        for key in ("effective ber", "symbol ber"))
 
 
-def nccl(text, ranks):
+def nccl_table(text):
+    """Extract standard nccl-tests rows: size, oop_time_us, oop_busbw, ip_time_us, ip_busbw, wrong."""
+    rows = []
+    for line in text.splitlines():
+        if re.match(r"^\s*\d+\s+\d+\s+\w+", line):
+            parts = line.split()
+            if len(parts) == 13:
+                rows.append({
+                    "size_bytes": int(parts[0]),
+                    "oop_time_us": number(parts[5]),
+                    "oop_algbw": number(parts[6]),
+                    "oop_busbw": number(parts[7]),
+                    "oop_wrong": int(parts[8]),
+                    "ip_time_us": number(parts[9]),
+                    "ip_algbw": number(parts[10]),
+                    "ip_busbw": number(parts[11]),
+                    "ip_wrong": int(parts[12]),
+                })
+    return rows
+
+
+def nccl(text, ranks, max_bytes=16 * 2**30):
     rows = [s.split() for s in text.splitlines() if re.match(r"^\s*\d+\s+\d+\s+\w+", s)]
     if re.search(r"#wrong\s*=\s*[1-9]|out of bounds values\s*:\s*[1-9]|NCCL WARN|FAILED", text, re.I):
         return "FAIL", "出现校验错误或 NCCL 报错"
     if not rows or "#wrong" not in text or any(len(row) != 13 for row in rows):
         return "INCOMPLETE", "缺少标准 nccl-tests 双组结果"
     sizes, bw = set(), []
+    key_bw = {}
     for row in rows:
         if any(int(row[i]) != 0 for i in (8, 12)):
             return "FAIL", f"{row[0]} 字节 #wrong 非零"
@@ -241,13 +396,19 @@ def nccl(text, ranks):
         sizes.add(size)
         if size >= 511 * 2**20:
             bw.extend(number(row[i], positive=True) for i in (7, 11))
+        for label, target in (("1G", 2**30), ("2G", 2**31), ("4G", 2**32),
+                              ("8G", 2**33), ("16G", 2**34)):
+            if 0 <= target - size < ranks * 4:
+                key_bw[label] = f"oop={float(row[7]):.1f}/ip={float(row[11]):.1f}"
     # Gather / scatter / alltoall round down to a multiple of nranks * sizeof(float).
-    expected = [2**n for n in range(3, 35)]
+    max_exp = int(round(math.log2(max_bytes)))
+    expected = [2**n for n in range(3, max_exp + 1)]
     if not all(any(0 <= n - s < ranks * 4 for s in sizes) for n in expected if n >= ranks * 4):
-        return "INCOMPLETE", "消息长度未覆盖至 16 GiB"
+        return "INCOMPLETE", f"消息长度未覆盖至 {max_bytes // 2**30} GiB"
     if not re.search(r"out of bounds values\s*:\s*0\b", text, re.I):
         return "INCOMPLETE", "缺少校验结尾"
-    return "PASS", f"#wrong=0，≥512 MiB busbw {min(bw):.1f}–{max(bw):.1f} GB/s"
+    extra = " ".join(f"{k}:{key_bw[k]}" for k in ("1G", "2G", "4G", "8G", "16G") if k in key_bw)
+    return "PASS", f"#wrong=0，≥512 MiB busbw {min(bw):.1f}–{max(bw):.1f} GB/s" + (f" ({extra})" if extra else "")
 
 
 def cutlass(text):
@@ -261,15 +422,18 @@ def cutlass(text):
     return max(rates)
 
 
-def bandwidth(text, names, size, minimum=None):
+def _parse_bandwidth_matrices(text, names, size):
     try:
         doc = json.loads(text)["nvbandwidth"]
         if doc.get("error"):
-            return "FAIL", str(doc["error"])
+            return None, ("FAIL", str(doc["error"]))
         cases = doc["testcases"]
-        if any(c["status"] != "Passed" for c in cases):
-            return "FAIL", "NVBandwidth 未全部通过"
-        matrices = {c["name"]: c["bandwidth_matrix"] for c in cases}
+        by_name = {c["name"]: c for c in cases}
+        for name in names:
+            if name not in by_name or by_name[name].get("status") != "Passed":
+                return None, ("FAIL", f"NVBandwidth {name} 未通过")
+        matrices = {name: by_name[name]["bandwidth_matrix"] for name in names}
+        return matrices, None
     except json.JSONDecodeError:
         matrices = {}
         for name in names:
@@ -277,6 +441,38 @@ def bandwidth(text, names, size, minimum=None):
             rows = [s.split() for s in section.splitlines()]
             by_id = {int(row[0]): row[1:] for row in rows if len(row) == size+1 and row[0].isdigit()}
             matrices[name] = [by_id[i] for i in range(size)]
+        return matrices, None
+
+
+def bandwidth_per_gpu(text, name, size):
+    """Return per-source-GPU stats (valid_peers, min, p5, mean, max) for Sheet 04 / Sheet 06."""
+    matrices, err = _parse_bandwidth_matrices(text, [name], size)
+    if err or not matrices:
+        return {}
+    matrix = matrices[name]
+    out = {}
+    if "device_to_device" in name:
+        for i, row in enumerate(matrix):
+            vals = [number(v, positive=True) for j, v in enumerate(row) if j != i and v != "N/A"]
+            if vals:
+                out[i] = {
+                    "valid_peers": len(vals),
+                    "min": round(min(vals), 2),
+                    "p5": round(percentile(vals, 5), 2),
+                    "mean": round(statistics.mean(vals), 2),
+                    "max": round(max(vals), 2),
+                }
+    else:
+        vals = [number(v, positive=True) for row in matrix for v in row if v != "N/A"]
+        for i, v in enumerate(vals):
+            out[i] = {"value": round(v, 2)}
+    return out
+
+
+def bandwidth(text, names, size, minimum=None, median_ratio=None):
+    matrices, err = _parse_bandwidth_matrices(text, names, size)
+    if err:
+        return err
     results = []
     for name in names:
         matrix = matrices[name]
@@ -290,15 +486,20 @@ def bandwidth(text, names, size, minimum=None):
             if len(values) != size:
                 return "INCOMPLETE", f"{name} 未测齐 {size} 卡"
         avg = statistics.mean(values)
-        results.append(f"{name} n={len(values)} min={min(values):.1f} mean={avg:.1f} GB/s")
+        p5 = percentile(values, 5)
+        med = statistics.median(values)
+        results.append(f"{name} n={len(values)} min={min(values):.1f} p5={p5:.1f} mean={avg:.1f} GB/s")
         if minimum and avg < minimum:
             return "FAIL", f"{results[-1]} < {minimum}"
+        if median_ratio and min(values) < med * median_ratio:
+            return "FAIL", f"{results[-1]} 最低值低于中位数 {med:.1f} 的 {median_ratio*100:.0f}%"
     return "PASS", " | ".join(results)
 
 
-def dmon(path, seconds, site, power):
+def dmon(path, seconds, site, power, gpus_per_tray=4):
     # Streaming aggregation keeps a 24-hour run bounded in memory.
-    samples = {g: [0, 0, 0, 0, 0, 0, 0] for g in GPUS}
+    expected_gpus = set(range(gpus_per_tray))
+    samples = {g: [0, 0, 0, 0, 0, 0, 0] for g in expected_gpus}
     gaps = 0
     with path.open(encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -306,6 +507,8 @@ def dmon(path, seconds, site, power):
             if not parts or parts[0] != "GPU" or len(parts) < 2 or not parts[1].isdigit():
                 continue
             gpu = int(parts[1])
+            if gpu not in samples:
+                continue
             if len(parts) != 8 or "N/A" in parts:
                 gaps += 1
                 continue

@@ -3,6 +3,7 @@ import base64
 import csv
 import json
 import os
+import re
 import ssl
 import subprocess as sp
 import threading
@@ -15,16 +16,49 @@ import checks as ck
 HEAD = "mut_headnode"
 
 
+def _cpu_temp_max_c(text):
+    vals = []
+    for line in text.splitlines():
+        m = re.search(r"temp_c=([\d.]+)", line)
+        if m:
+            vals.append(float(m[1]))
+    return max(vals) if vals else None
+
+
 def snapshot(run, h, phase):
+    from modules import bash
+    g_cnt = run.gpus_per_tray
+    expected_gpus = set(range(g_cnt))
     def limits(t):
         rows = list(csv.reader(t.splitlines()))
-        if len(rows) != 4 or any(len(r) != 3 for r in rows) or {int(r[0]) for r in rows} != ck.GPUS:
+        if len(rows) != g_cnt or any(len(r) != 3 for r in rows) or {int(r[0]) for r in rows} != expected_gpus:
             return "INCOMPLETE", "功率上限字段缺失"
         values = {ck.number(v) for r in rows for v in r[1:]}
         return ck.verdict(values == {run.site["gpu_limit_w"]}, f"默认/强制功率上限 {sorted(values)} W")
     run.cmd(h, f"power_{phase}.log", ["nvidia-smi", "-q", "-d", "POWER,TEMPERATURE,CLOCK"])
     run.cmd(h, f"limits_{phase}.csv", ["nvidia-smi", "--query-gpu=index,power.default_limit,enforced.power.limit",
                                      "--format=csv,noheader,nounits"], limits)
+    # Sheet 05: CPU temperature snapshot via sysfs thermal/hwmon (zero root requirement)
+    cpu_t = run.cmd(h, f"cpu_temp_{phase}.log", bash('''
+found=0
+for z in /sys/class/thermal/thermal_zone*; do
+    [[ -r "$z/temp" ]] || continue
+    t=$(cat "$z/temp" 2>/dev/null || continue)
+    ty=$(cat "$z/type" 2>/dev/null || echo "zone")
+    [[ "$t" =~ ^[0-9]+$ ]] && awk -v n="$ty" -v v="$t" 'BEGIN{printf "%s temp_c=%.1f\n", n, v/1000.0}' && found=1
+done
+for f in /sys/class/hwmon/hwmon*/temp*_input; do
+    [[ -r "$f" ]] || continue
+    t=$(cat "$f" 2>/dev/null || continue)
+    lbl=$(cat "${f%_input}_label" 2>/dev/null || basename "$f")
+    [[ "$t" =~ ^[0-9]+$ ]] && awk -v n="$lbl" -v v="$t" 'BEGIN{printf "%s temp_c=%.1f\n", n, v/1000.0}' && found=1
+done
+(( found == 1 )) || echo "NO_THERMAL_SYSFS"
+'''), optional=True)
+    max_c = _cpu_temp_max_c(cpu_t)
+    if max_c is not None:
+        run.metric("05_power_burnin", h, "cpu", f"cpu_temp_{phase}_max_c", max_c, "C")
+
     def sensors(t):
         rows = [s.split("|") for s in t.splitlines() if s.count("|") >= 4]
         alerts = [r[0].strip() for r in rows if r[2].strip().lower() in
@@ -34,7 +68,8 @@ def snapshot(run, h, phase):
         if not any(r[2].strip().lower() == "ok" for r in rows):
             return "INCOMPLETE", "未识别有效 SDR"
         return "PASS", f"SDR {len(rows)} 条，冗余与漏液需结合厂商传感器复核"
-    run.cmd(h, f"bmc_sdr_{phase}.log", ["ipmitool", "sdr", "elist", "all"], sensors, 240)
+    run.cmd(h, f"bmc_sdr_{phase}.log", ["ipmitool", "sdr", "elist", "all"], sensors, 240,
+            allow_skip=True)
 
 
 # The foreground SSH connection owns this monitor. EOF, timeout and signals all
@@ -65,8 +100,10 @@ class Watch:
 
     def start(self, h):
         path = self.run.folder(h) / self.label
-        args = self.run.ssh(h, ["env", "LC_ALL=C", "timeout", "-k", "10", str(self.budget+20),
-                                "bash", "-c", WATCH, "monitor", str(self.budget)])
+        g_bytes = {str(g).encode() for g in range(self.run.gpus_per_tray)}
+        cmd = ["env", "LC_ALL=C", "timeout", "-k", "10", str(self.budget+20),
+               "bash", "-c", WATCH, "monitor", str(self.budget)]
+        args = cmd if self.run.site.get("local_mode") else self.run.ssh(h, cmd)
         with path.open("wb") as out, path.with_suffix(".stderr").open("wb") as err:
             p = sp.Popen(args, env=self.run.env, stdin=sp.PIPE, stdout=out, stderr=err,
                          start_new_session=True)
@@ -76,11 +113,10 @@ class Watch:
                 break
             with path.open("rb") as f:
                 rows = [s.split() for s in f.read(65536).splitlines()]
-            if {row[1] for row in rows if len(row) == 8 and row[0] == b"GPU" and b"N/A" not in row} == {
-                    b"0", b"1", b"2", b"3"}:
+            if {row[1] for row in rows if len(row) == 8 and row[0] == b"GPU" and b"N/A" not in row} >= g_bytes:
                 self.ready.add(h)
                 return
-        self.run.add(h, self.label, ("INCOMPLETE", "监控未启动或 4 卡采样字段不齐"))
+        self.run.add(h, self.label, ("INCOMPLETE", f"监控未启动或 {self.run.gpus_per_tray} 卡采样字段不齐"))
 
     def stop(self, h):
         p = self.procs[h]
@@ -96,12 +132,11 @@ class Watch:
 
     def __enter__(self):
         self.run.parallel("启动按秒遥测 "+self.label, self.start)
-        return len(self.ready) == 18 and all(p.poll() is None for p in self.procs.values())
+        return len(self.ready) == self.run.trays and all(p.poll() is None for p in self.procs.values())
 
     def __exit__(self, *_):
         from concurrent.futures import ThreadPoolExecutor
-        # Cleanup must also run when the main runner has been cancelled.
-        with ThreadPoolExecutor(max_workers=18) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, len(self.procs))) as pool:
             list(pool.map(self.stop, self.procs))
 
 
@@ -156,6 +191,9 @@ def monitor_meter(run, meter, stop, index):
                                 failed.append(key)
                 stop.wait(10)
         info = " ".join(f"{k} min={min(v):g} max={max(v):g}" for k, v in values.items())
+        for k, v in values.items():
+            run.metric("05_power_burnin", HEAD, f"meter_{index}", f"{k}_max", round(max(v), 3))
+            run.metric("05_power_burnin", HEAD, f"meter_{index}", f"{k}_min", round(min(v), 3))
         if failed:
             result = ("FAIL", f"{sorted(set(failed))} {info}")
         elif count < max(1, run.seconds/15):
@@ -169,6 +207,7 @@ def monitor_meter(run, meter, stop, index):
 
 def stress(run, is_power):
     from modules import diag, mndiag
+    g_cnt = run.gpus_per_tray
     if is_power:
         with Watch(run, "targeted_dmon.log", 11400) as ready:
             if not ready:
@@ -176,9 +215,9 @@ def stress(run, is_power):
                 return
             run.parallel("单托盘 targeted_power", lambda h: diag(run, h, "targeted_power", "power_targeted.json"))
         for h in run.online:
-            run.add(h, "targeted_dmon.log", ck.evaluate(lambda p: ck.dmon(p, 1, run.site, False),
-                                                       run.folder(h)/"targeted_dmon.log"),
-                    evidence="targeted_dmon.log")
+            run.add(h, "targeted_dmon.log", ck.evaluate(
+                lambda p: ck.dmon(p, 1, run.site, False, gpus_per_tray=g_cnt),
+                run.folder(h)/"targeted_dmon.log"), evidence="targeted_dmon.log")
     label = "power_dmon.log" if is_power else "burnin_dmon.log"
     meters = list(run.site["meters"])
     if not meters and os.environ.get("POWER_SHELF_IP"):
@@ -199,12 +238,22 @@ def stress(run, is_power):
         for worker in workers:
             worker.start()
         try:
-            tag = "power_mndiag_peak" if is_power else "burnin_mndiag_mnubergemm"
-            mndiag(run, "mnubergemm", tag, f"mnubergemm.time_to_run={run.seconds}", run.seconds)
+            if run.trays > 1:
+                tag = "power_mndiag_peak" if is_power else "burnin_mndiag_mnubergemm"
+                mndiag(run, "mnubergemm", tag, f"mnubergemm.time_to_run={run.seconds}", run.seconds)
+            else:
+                # Single-tray fallback: run DCGM targeted_power with requested duration
+                run.parallel("单托盘持续满载", lambda h: run.cmd(
+                    h, "single_tray_burnin.json",
+                    ["dcgmi", "diag", "-r", "targeted_power",
+                     "-p", f"targeted_power.test_duration={run.seconds}", "-j"],
+                    lambda t: ck.dcgm(t, "targeted_power", gpus_per_tray=g_cnt),
+                    run.seconds + 600, allow_skip=True))
         finally:
             stop.set()
             for worker in workers:
                 worker.join()
     for h in run.online:
-        run.add(h, label, ck.evaluate(lambda p: ck.dmon(p, run.seconds, run.site, is_power),
-                                      run.folder(h)/label), evidence=label)
+        run.add(h, label, ck.evaluate(
+            lambda p: ck.dmon(p, run.seconds, run.site, is_power, gpus_per_tray=g_cnt),
+            run.folder(h)/label), evidence=label)

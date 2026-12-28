@@ -25,18 +25,67 @@ HEAD = "mut_headnode"
 MODULES = ("00_env", "01_gpu", "02_comm_nvlink", "03_power", "04_burnin_12h",
            "05_cpu", "06_memory", "07_storage", "08_network", "09_recovery")
 DEFAULTS = {
-    "burnin_min_seconds": 43200, "power_min_seconds": 600, "gpu_min_w": 1300,
-    "gpu_limit_w": 1400, "sut_gbs": 800, "mut_gbs": 650, "spread_percent": 3,
-    "hpl_n": 884736, "hpl_nb": 2048, "hpl_type": "FP16", "loom_seconds": 600,
-    "pair_debug": False, "nccl_extra": [], "stress_seconds": 300,
-    "stream_bin": "stream", "fio_dir": "", "network": [], "meters": [],
-    "switches": [], "cutlass_bin": "cutlass_profiler", "kernels": {},
-    "minima": {}, "ca_file": "", "baseline": ""
+    "trays": 18,
+    "gpus_per_tray": 4,
+    "nvlinks_per_gpu": 18,
+    "cpu_sockets": 2,
+    "cpu_cores": 144,
+    "mem_min_gib": 840,
+    "page_size": 65536,
+    "gpu_min_mem_mib": 260000,
+    "gpu_name_regex": r"\bG?B300\b",
+    "min_driver_major": 580,
+    "local_mode": False,
+    "burnin_min_seconds": 43200,
+    "power_min_seconds": 600,
+    "gpu_min_w": 1300,
+    "gpu_limit_w": 1400,
+    "sut_gbs": 800,
+    "mut_gbs": 650,
+    "spread_percent": 3,
+    "median_ratio_gpu": 0.95,
+    "median_ratio_host": 0.90,
+    "hpl_n": 884736,
+    "hpl_nb": 2048,
+    "hpl_type": "FP16",
+    "hpl_nprow": 8,
+    "hpl_npcol": 9,
+    "nccl_max_size": "16G",
+    "loom_seconds": 600,
+    "pair_debug": False,
+    "nccl_extra": [],
+    "stress_seconds": 300,
+    "stream_bin": "stream",
+    "cpu_fma_bin": "",
+    "fio_dir": "",
+    "fio_dirs": [],
+    "fio_allow_write": False,
+    "network": [],
+    "meters": [],
+    "switches": [],
+    "cutlass_bin": "cutlass_profiler",
+    "gemm_rounds": 3,
+    "kernels": {},
+    "minima": {},
+    "ca_file": "",
+    "baseline": "",
+    "cuda_samples_dir": "",
 }
 
 
 def stamp():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_size_bytes(text):
+    match = re.fullmatch(r"(\d+)\s*([KMGTP]?)", str(text).strip(), re.I)
+    if not match:
+        raise ValueError(f"无法解析数据大小 {text}")
+    unit = {"": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40, "P": 2**50}[match[2].upper()]
+    val = int(match[1]) * unit
+    if val <= 0:
+        raise ValueError(f"数据大小必须为正 {text}")
+    return val
 
 
 def load_site(path):
@@ -46,10 +95,17 @@ def load_site(path):
     if path.exists():
         overrides = json.loads(path.read_text(encoding="utf-8-sig"))
         for key, value in overrides.items():
-            if key not in site or type(value) is not type(site[key]):
-                raise ValueError(f"配置项未知或类型不符 {key}")
+            if key not in site:
+                raise ValueError(f"配置项未知 {key}")
+            expected_type = type(site[key])
+            if expected_type is float and type(value) in (int, float):
+                value = float(value)
+            elif type(value) is not expected_type:
+                raise ValueError(f"配置项类型不符 {key}")
             if type(value) is int and not 1 <= value <= 2147483647:
                 raise ValueError(f"参数越界 {key}")
+            if type(value) is float and not 0.0 < value <= 1.0:
+                raise ValueError(f"比例参数越界 {key}")
             site[key] = value
     if site["hpl_type"] not in ("FP16", "FP8", "FP4") or set(site["nccl_extra"]) - {8, 64}:
         raise ValueError("检查 hpl_type / nccl_extra")
@@ -57,8 +113,10 @@ def load_site(path):
         raise ValueError("nccl_extra 不允许重复规模")
     if site["gpu_min_w"] > site["gpu_limit_w"]:
         raise ValueError("gpu_min_w 超出功率上限")
+    parse_size_bytes(site["nccl_max_size"])
     for key, value in site["minima"].items():
-        if key not in {"cpu", "triad", "bf16", "fp8", "fp4", "read", "write", "randread", "randwrite"}:
+        if key not in {"cpu", "fma", "triad", "bf16", "fp8", "fp4", "hbm",
+                       "read", "write", "randread", "randwrite"}:
             raise ValueError(f"未知下限 {key}")
         site["minima"][key] = ck.number(value, positive=True)
     for meter in site["meters"]:
@@ -69,15 +127,18 @@ def load_site(path):
             raise ValueError("请使用无凭据、无查询参数的 HTTPS 传感器地址，检查 fields")
     if any(not isinstance(k, str) for k in site["switches"]):
         raise ValueError("switches 应为主机名或 IP")
+    for entry in site["fio_dirs"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not entry["path"].startswith("/"):
+            raise ValueError("fio_dirs 每项需为含绝对路径 path 的对象")
     return site
 
 
-def hosts_from(text):
+def hosts_from(text, expected_trays=18):
     hosts = [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", h) for h in hosts):
         raise ValueError("hosts.txt 每行只能有一个管理 IP 或主机名")
-    if len(hosts) != 18 or len(set(h.lower() for h in hosts)) != 18:
-        raise ValueError("GB300 NVL72 要求恰好 18 个不同计算托盘（含主控）")
+    if len(hosts) != expected_trays or len(set(h.lower() for h in hosts)) != expected_trays:
+        raise ValueError(f"GB300 验收配置要求恰好 {expected_trays} 个不同计算托盘（含主控）")
     return hosts
 
 
@@ -105,6 +166,7 @@ class Run:
 
     def __init__(self, module, seconds, hosts, site):
         self.module, self.seconds, self.hosts, self.site = module, seconds, hosts, site
+        self.script_dir = Path(__file__).resolve().parent
         self.user = os.environ["SSH_USER"]
         self.hpc = os.environ["HPC_BENCH_DIR"]
         self.dcgm = Path(os.environ["DCGM_LOG_DIR"])
@@ -118,11 +180,24 @@ class Run:
         self.hostfile = self.root / "hosts.txt"
         self.online = []
         self.records = []
+        self.metrics = []
         self.snapshot = {}
         self.lock = threading.Lock()
         self.cancel = threading.Event()
         self.env = {k: v for k, v in os.environ.items() if k not in ("REDFISH_USER", "REDFISH_PASS")}
         self.env["LC_ALL"] = "C"
+
+    @property
+    def trays(self):
+        return self.site["trays"]
+
+    @property
+    def gpus_per_tray(self):
+        return self.site["gpus_per_tray"]
+
+    @property
+    def total_gpus(self):
+        return self.trays * self.gpus_per_tray
 
     def folder(self, host):
         return self.head if host == HEAD else self.root / "raw" / host
@@ -152,19 +227,26 @@ class Run:
             print(json.dumps(row, ensure_ascii=False), file=f)
         return status
 
+    def metric(self, category, host, entity, name, value, unit="", status="", note=""):
+        row = dict(category=category, host=host, entity=entity, name=name,
+                   value=value, unit=unit, status=status, note=note, at=stamp())
+        with self.lock:
+            self.metrics.append(row)
+
     def ssh(self, host, args):
         return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=15",
                 "-o", "ServerAliveCountMax=3", f"{self.user}@{host}", shlex.join(args)]
 
     def cmd(self, host, file, args, check=ck.collected, limit=120, *, optional=False,
-            cwd=None, binary=False):
+            allow_skip=False, cwd=None, binary=False):
         """Stream stdout and stderr separately, never via a pipeline that hides exit codes."""
         if self.cancel.is_set():
             return ""
         path = self.folder(host) / file
-        err = path.with_name(file + ".stderr")
-        if host != HEAD:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        err = path.with_name(path.name + ".stderr")
+        if host != HEAD and not self.site.get("local_mode"):
             args = self.ssh(host, ["env", "LC_ALL=C", "timeout", "-k", "15", str(limit), *args])
         started = time.monotonic()
         reason = ""
@@ -187,6 +269,7 @@ class Run:
                 rc = 127
         elapsed = round(time.monotonic() - started, 3)
         raw = "" if binary else path.read_text(encoding="utf-8", errors="replace")
+        err_text = err.read_text(encoding="utf-8", errors="replace").strip()
         if reason or rc in (124, 137):
             result = ("INCOMPLETE", reason or "命令超时或被终止")
         elif rc:
@@ -195,8 +278,14 @@ class Run:
                 diag = ck.evaluate(check, raw)
                 if diag[0] == "FAIL":
                     result = diag
-            if optional and rc in (127, 77):
-                result = ("SKIP", "工具不可用")
+            if (optional or allow_skip) and rc in (127, 77):
+                hint = err_text.splitlines()[-1][:120] if err_text else "工具不可用或当前平台不支持"
+                result = ("SKIP", hint)
+            elif allow_skip and re.search(
+                r"Operation not permitted|Permission denied|not supported|not found|No such file|Could not open device",
+                err_text, re.I):
+                hint = err_text.splitlines()[-1][:120]
+                result = ("SKIP", f"跳过（{hint}）")
         else:
             result = ck.evaluate(check, path if binary else raw)
         self.add(host, file, result, rc=rc, elapsed=elapsed, evidence=file, optional=optional)
@@ -211,8 +300,9 @@ class Run:
                 fn(h)
             except Exception:
                 self.add(h, phase, ("ERROR", traceback.format_exc()))
-        with ThreadPoolExecutor(max_workers=18) as pool:
-            list(pool.map(safe, self.online if hosts is None else hosts))
+        target = self.online if hosts is None else hosts
+        with ThreadPoolExecutor(max_workers=max(1, min(18, len(target)))) as pool:
+            list(pool.map(safe, target))
 
     def status(self, host=None):
         return ck.worst(row["status"] for row in self.records
@@ -236,24 +326,47 @@ class Run:
         status = self.status()
         by_host = {h: self.status(h) for h in self.hosts}
         counts = Counter(r["status"] for r in self.records if not r["optional"])
-        self.log(f"{status}  已识别托盘 {len(self.online)}/18  逐项结果见 summary.csv")
+        opt_counts = Counter(r["status"] for r in self.records if r["optional"])
+        self.log(f"{status}  已识别托盘 {len(self.online)}/{self.trays}  逐项结果见 summary.csv")
         summary = dict(run=self.name, started=self.started, finished=stamp(), status=status,
                        requested_seconds=self.seconds, trays=by_host, head=self.status(HEAD),
-                       counts=counts, site=self.site, snapshot=self.snapshot, results=self.records)
+                       counts=dict(counts), optional_counts=dict(opt_counts),
+                       site=self.site, snapshot=self.snapshot,
+                       metrics=self.metrics, results=self.records)
         (self.root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                                                 encoding="utf-8")
-        with (self.root / "summary.csv").open("w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=self.records[0].keys())
+        (self.root / "checklist_metrics.json").write_text(
+            json.dumps(self.metrics, ensure_ascii=False, indent=2), encoding="utf-8")
+        if self.records:
+            with (self.root / "summary.csv").open("w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(f, fieldnames=self.records[0].keys())
+                writer.writeheader()
+                for row in self.records:
+                    writer.writerow({k: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@"))
+                                     else v for k, v in row.items()})
+        metric_fields = ["category", "host", "entity", "name", "value", "unit", "status", "note", "at"]
+        with (self.root / "checklist_metrics.csv").open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=metric_fields)
             writer.writeheader()
-            for row in self.records:
+            for row in self.metrics:
                 writer.writerow({k: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@"))
                                  else v for k, v in row.items()})
         with (self.root / "summary.txt").open("w", encoding="utf-8") as f:
-            print(self.name, status, f"识别 {len(self.online)}/18，托盘状态不含整柜项", file=f)
+            print(self.name, status, f"识别 {len(self.online)}/{self.trays}，托盘状态不含整柜项", file=f)
             print("必测检查记录", " ".join(f"{key}={counts[key]}" for key in
                   ("PASS", "FAIL", "ERROR", "INCOMPLETE", "SKIP")), file=f)
+            if opt_counts:
+                print("选测检查记录", " ".join(f"{key}={opt_counts[key]}" for key in
+                      ("PASS", "FAIL", "ERROR", "INCOMPLETE", "SKIP")), file=f)
             print(" ".join(f"{h}={s}" for h, s in by_host.items()), file=f)
             print("仅为已执行项目初筛。选测不参与总判定，未设下限的性能只记录。", file=f)
+            skipped = [r for r in self.records if r["status"] == "SKIP"]
+            if skipped:
+                print(f"\n[SKIP 汇总 ({len(skipped)} 项)]", file=f)
+                for r in skipped:
+                    flag = "选测 " if r["optional"] else ""
+                    print(f"  {flag}{r['host']} {r['item']} SKIP {r['detail']}", file=f)
+            print("\n[明细]", file=f)
             for r in sorted(self.records, key=lambda x: (x["status"] == "PASS", x["optional"],
                                                          x["host"], x["item"])):
                 if r["status"] != "PASS" or r["detail"] != "已采集":
@@ -268,7 +381,10 @@ class Run:
         tmp.replace(dest.with_suffix(".tar.gz"))
         for ext in ("txt", "csv", "json"):
             dest.with_suffix("." + ext).write_bytes((self.root / f"summary.{ext}").read_bytes())
-        print(f"归档 {dest}.tar.gz\n初筛 {dest}.txt", flush=True)
+        (self.report / f"{self.name}_metrics.csv").write_bytes(
+            (self.root / "checklist_metrics.csv").read_bytes())
+        print(f"归档 {dest}.tar.gz\n初筛 {dest}.txt\n指标 {self.report}/{self.name}_metrics.csv",
+              flush=True)
         return 130 if self.cancel.is_set() else (0 if status == "PASS" else 1)
 
 
@@ -282,8 +398,9 @@ def main():
         seconds = args.seconds if args.seconds is not None else durations.get(args.module)
         if seconds is not None and (args.module not in durations or not 1 <= seconds <= 2147483647):
             parser.error("只有 03/04 接受正整数秒数")
-        hosts = hosts_from(Path(os.environ["HOSTS_FILE"]).read_text(encoding="utf-8-sig"))
         site = load_site(Path(os.environ["ACCEPT_CONFIG"]).resolve())
+        hosts = hosts_from(Path(os.environ["HOSTS_FILE"]).read_text(encoding="utf-8-sig"),
+                           expected_trays=site["trays"])
         run = Run(args.module, seconds, hosts, site)
         run.prepare()
         if os.name == "posix":
