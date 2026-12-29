@@ -44,9 +44,23 @@ def environment(run, recovery):
                 lambda t: memory(t, run.site["mem_min_gib"]))
         run.cmd(h, "page_size.log", ["getconf", "PAGESIZE"],
                 lambda s: ck.verdict(int(s) == run.site["page_size"], s.strip()))
-        run.cmd(h, "services.log", ["systemctl", "is-active", "nvidia-dcgm",
-                                    "nvidia-persistenced", "nvidia-imex"],
-                allow_skip=run.trays == 1)
+        def check_services(t):
+            states = dict(s.split("=", 1) for s in t.splitlines() if "=" in s)
+            req = ("nvidia-dcgm", "nvidia-persistenced", "nvidia-imex") if run.trays > 1 else ("nvidia-persistenced",)
+            bad = [f"{k}={states.get(k, 'missing')}" for k in req if states.get(k) != "active"]
+            if bad:
+                if run.trays == 1:
+                    return "SKIP", f"单托盘常驻服务未全启 ({', '.join(bad)})"
+                return "FAIL", f"常驻服务未运行: {', '.join(bad)}"
+            return "PASS", ", ".join(f"{k}={v}" for k, v in states.items())
+        run.cmd(h, "services.log", bash('''
+command -v systemctl >/dev/null 2>&1 || exit 77
+[[ -d /run/systemd/system ]] || exit 77
+for s in nvidia-dcgm nvidia-persistenced nvidia-imex; do
+    st=$(systemctl is-active "$s" 2>/dev/null || true)
+    echo "$s=${st:-inactive}"
+done
+'''), check_services, allow_skip=run.trays == 1)
         fab_raw = run.cmd(h, "fabric.xml", ["nvidia-smi", "-q", "-x"],
                           lambda s: ck.gpu_xml(s, fabric=True, gpus_per_tray=run.gpus_per_tray))
         if fab_raw:
@@ -54,11 +68,15 @@ def environment(run, recovery):
                 f_rows = ck.gpu_xml_metrics(fab_raw)
                 with run.lock:
                     for r in f_rows:
-                        if r["fabric_state"] == "Completed" and r["fabric_status"] == "Success":
-                            fabric_gpus += 1
                         cu = (r.get("cluster_uuid") or "").strip()
-                        if cu and cu.upper() != "N/A":
+                        has_real_cu = bool(cu and cu.upper() != "N/A" and set(cu) - {"0", "-"})
+                        if r["fabric_state"] == "Completed" and r["fabric_status"] == "Success":
+                            if run.trays == 1 or has_real_cu or not cu:
+                                fabric_gpus += 1
+                        if has_real_cu:
                             cluster_uuids.add(cu)
+                        elif cu and not (set(cu) - {"0", "-"}):
+                            cluster_uuids.add("ZERO_UUID")
             except Exception:
                 pass
         links_raw = run.cmd(h, "links.log", ["nvidia-smi", "nvlink", "-s"],
@@ -146,14 +164,21 @@ done
         run.add(HEAD, "nic_consistency", ck.verdict(
             all(sig == first_sig for sig in nic_signatures.values()),
             f"各托盘 RDMA 网卡数量({first_sig[0]})与固件({first_sig[1]})一致性"), optional=True)
-    if fabric_gpus > 0:
-        same_domain = fabric_gpus if len(cluster_uuids) <= 1 else 0
-        run.metric("01_rack_joint", HEAD, "rack", "same_domain_gpus", same_domain)
+    if fabric_gpus > 0 or cluster_uuids:
+        real_uuids = cluster_uuids - {"ZERO_UUID"}
+        has_zero = "ZERO_UUID" in cluster_uuids
         run.metric("02_inventory", HEAD, "rack", "total_active_nvlink_endpoints", total_active_links)
-        if len(cluster_uuids) > 1:
-            run.add(HEAD, "fabric_domain", ("FAIL", f"发现 {len(cluster_uuids)} 个隔离 Fabric ClusterUUID"))
-        elif len(cluster_uuids) == 1:
-            run.add(HEAD, "fabric_domain", ("PASS", f"{fabric_gpus} 卡处于同一 Fabric 域 {next(iter(cluster_uuids))}"))
+        if run.trays > 1 and (has_zero or len(real_uuids) > 1):
+            run.metric("01_rack_joint", HEAD, "rack", "same_domain_gpus", 0)
+            run.add(HEAD, "fabric_domain",
+                    ("FAIL", f"MNNVL ClusterUUID 异常（零值域={has_zero}，不同域数={len(real_uuids)}）"))
+        elif len(real_uuids) == 1 and not has_zero:
+            run.metric("01_rack_joint", HEAD, "rack", "same_domain_gpus", fabric_gpus)
+            run.add(HEAD, "fabric_domain", ("PASS", f"{fabric_gpus} 卡处于同一 Fabric 域 {next(iter(real_uuids))}"))
+        elif run.trays == 1 and has_zero and not real_uuids:
+            run.add(HEAD, "fabric_domain", ("SKIP", "单节点无跨托盘 MNNVL ClusterUUID"), optional=True)
+        else:
+            run.metric("01_rack_joint", HEAD, "rack", "same_domain_gpus", fabric_gpus)
     if run.trays > 1:
         raw_imex = run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"], lambda t: ck.imex(t, run.hosts))
         if raw_imex and ck.imex(raw_imex, run.hosts)[0] == "PASS":

@@ -497,6 +497,7 @@ class Rack(unittest.TestCase):
     def test_environment_and_recovery(self):
         original = self.reply
         rebooted = False
+        zero_domain = False
         def reply(h, args):
             if args == modules.BOOT:
                 rc, value = original(h, args)
@@ -504,9 +505,12 @@ class Rack(unittest.TestCase):
             if args[0] in ("nvidia-imex-ctl", "nvidia-smi") and "-x" not in args:
                 return original(h, args)
             if "-x" in args:
-                card = ("<gpu><fabric><state>Completed</state><status>Success</status>"
-                        "<clusterUuid>11111111-2222-3333-4444-555555555555</clusterUuid></fabric></gpu>")
+                cu = "00000000-0000-0000-0000-000000000000" if zero_domain else "11111111-2222-3333-4444-555555555555"
+                card = (f"<gpu><fabric><state>Completed</state><status>Success</status>"
+                        f"<clusterUuid>{cu}</clusterUuid></fabric></gpu>")
                 return 0,"<log>"+card*4+"</log>"
+            if args[0] == "bash" and "systemctl" in " ".join(args):
+                return 0, "nvidia-dcgm=active\nnvidia-persistenced=active\nnvidia-imex=active\n"
             values = {"lscpu":"Socket(s): 2\nCPU(s): 144", "getconf":"65536", "dcgmi":"dcgmi 4.7.0",
                       "nvcc":"CUDA release 13.0", "cat":"MemTotal: 980000000 kB"}
             return 0,values.get(args[0],"ok")
@@ -519,6 +523,11 @@ class Rack(unittest.TestCase):
         self.assertEqual(self.execute(recovery),0)
         self.assertEqual(len([r for r in recovery.records if r["item"]=="reboot"]),18)
         self.assertFalse(any("reboot" in c for _,c in self.calls))
+        # Multi-tray rack with all-zero ClusterUUID must fail fabric_domain
+        zero_domain = True
+        bad_env = self.make("00_env")
+        self.assertEqual(self.execute(bad_env), 1)
+        self.assertTrue(any(r["item"]=="fabric_domain" and r["status"]=="FAIL" for r in bad_env.records))
 
     def test_power_and_burnin_dry_run(self):
         original = self.reply
