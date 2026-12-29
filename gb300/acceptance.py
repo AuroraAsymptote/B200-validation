@@ -315,7 +315,9 @@ class Run:
             result = ("INCOMPLETE", reason or "命令超时或被终止")
         elif rc:
             result = ("ERROR", f"退出码 {rc}，见 {err.name}")
-            if rc in (226, 205) and raw and ("diag" in file or "targeted" in file):
+            if rc == 235 and file == "dcgm.log" and re.search(r"\b\d+\.\d+", raw):
+                result = ck.evaluate(check, raw)
+            elif rc in (226, 205) and raw and ("diag" in file or "targeted" in file):
                 diag = ck.evaluate(check, raw)
                 if diag[0] == "FAIL":
                     result = diag

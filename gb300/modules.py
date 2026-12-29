@@ -44,19 +44,36 @@ def _cfg_img(run, key, env_key):
 
 def _nvbw_cmd(run, extra_args):
     timg = _cfg_img(run, "tools_image", "GB300_TOOLS_IMAGE")
+    dimg = _cfg_img(run, "dcgm_image", "GB300_DCGM_IMAGE")
     base = ["nvbandwidth", "--format", "json", *extra_args]
-    if not timg:
+    if not timg and not dimg:
         return base
     return bash('''
-timg=$1; shift
+timg=$1; dimg=$2; shift 2
 if command -v nvbandwidth >/dev/null 2>&1; then
     exec "$@"
-elif command -v docker >/dev/null 2>&1 && docker image inspect "$timg" >/dev/null 2>&1; then
-    exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 "$timg" "$@"
-else
-    exit 77
 fi
-''', timg, *base)
+for p in /usr/libexec/datacenter-gpu-manager-4/plugins/cuda13/nvbandwidth \
+         /usr/libexec/datacenter-gpu-manager-4/plugins/cuda12/nvbandwidth; do
+    if [[ -x "$p" ]]; then shift; exec "$p" "$@"; fi
+done
+if [[ -n "$timg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$timg" >/dev/null 2>&1; then
+    if docker run --rm "$timg" bash -c "command -v nvbandwidth >/dev/null 2>&1" >/dev/null 2>&1; then
+        exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 "$timg" "$@"
+    fi
+fi
+if [[ -n "$dimg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$dimg" >/dev/null 2>&1; then
+    shift
+    exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 --entrypoint bash "$dimg" -c '
+        for p in /usr/libexec/datacenter-gpu-manager-4/plugins/cuda13/nvbandwidth \
+                 /usr/libexec/datacenter-gpu-manager-4/plugins/cuda12/nvbandwidth nvbandwidth; do
+            if command -v "$p" >/dev/null 2>&1 || [[ -x "$p" ]]; then exec "$p" "$@"; fi
+        done
+        exit 77
+    ' _ "$@"
+fi
+exit 77
+''', timg, dimg, *base)
 
 
 def _hpc_wrap(run, mpi_args, ranks):

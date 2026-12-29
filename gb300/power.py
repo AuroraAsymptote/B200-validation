@@ -259,7 +259,10 @@ class HostBurnCompanion:
             p.stdin.flush()
         except OSError:
             pass
-        p.stdin.close()
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
         try:
             p.wait(timeout=20)
         except sp.TimeoutExpired:
@@ -319,7 +322,10 @@ class Watch:
     def stop(self, h):
         p = self.procs[h]
         early = p.poll() is not None
-        p.stdin.close()
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
         try:
             p.wait(timeout=15)
         except sp.TimeoutExpired:
