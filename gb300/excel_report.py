@@ -375,16 +375,46 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
         online_cnt = sum(1 for r in env_doc.get("results", [])
                          if r["item"] == "boot_pre.log" and r["status"] == "PASS")
         if online_cnt:
-            put("整柜清点", "F9", online_cnt, "alert" if online_cnt < exp_trays else "",
-                f"在线计算托盘 {online_cnt} < {exp_trays}")
+            hl_t = "alert" if online_cnt < exp_trays else ("warn" if online_cnt < arch["compute_trays"] else "")
+            put("整柜清点", "F9", online_cnt, hl_t,
+                f"在线计算托盘 {online_cnt} (GB300 整柜理论 {arch['compute_trays']} 台)")
         ver_recs = [r for r in env_doc.get("results", []) if r["item"] == "versions"]
         if ver_recs:
             v_ok = 1 if ver_recs[-1]["status"] == "PASS" else 0
             put("整柜清点", "F30", v_ok, "" if v_ok == 1 else "alert", "托盘间固件/软件版本不一致")
     sw_ok = find_metric("nvswitch_trays_healthy")
     if sw_ok is not None:
-        put("整柜清点", "F15", int(sw_ok), "alert" if int(sw_ok) < 9 else "", f"NVSwitch 在线 {sw_ok}/9")
-        put("整柜清点", "F17", int(sw_ok), "alert" if int(sw_ok) < 9 else "", f"NVSwitch 健康 {sw_ok}/9")
+        put("整柜清点", "F15", int(sw_ok), "alert" if int(sw_ok) < arch["nvswitch_trays"] else "", f"NVSwitch 在线 {sw_ok}/9")
+        put("整柜清点", "F16", int(sw_ok) * 2, "alert" if int(sw_ok) * 2 < arch["nvswitch_asics_total"] else "", f"NVSwitch ASIC {int(sw_ok)*2}/18")
+        put("整柜清点", "F17", int(sw_ok), "alert" if int(sw_ok) < arch["nvswitch_trays"] else "", f"NVSwitch 健康 {sw_ok}/9")
+    cx8_list = [int(m["value"]) for m in all_metrics if m["name"] == "cx8_pci_funcs"]
+    if cx8_list:
+        cx8_tot = sum(cx8_list)
+        put("整柜清点", "F22", cx8_tot, "alert" if cx8_tot < exp_trays * 4 else ("warn" if cx8_tot < arch["cx8_nics_total"] else ""),
+            f"ConnectX-8 识别数 {cx8_tot} (整柜理论 {arch['cx8_nics_total']})")
+    bf3_list = [int(m["value"]) for m in all_metrics if m["name"] == "bf3_pci_funcs"]
+    if bf3_list:
+        # Each BF3 B3240 dual-port card typically exposes 2 PCIe PFs; normalize to card count if 2/tray
+        bf3_cards = sum(max(1, v // 2) if v >= 2 else v for v in bf3_list)
+        put("整柜清点", "F23", bf3_cards, "alert" if bf3_cards < exp_trays else ("warn" if bf3_cards < arch["bf3_dpus_total"] else ""),
+            f"BlueField-3 识别数 {bf3_cards} (整柜理论 {arch['bf3_dpus_total']})")
+    e1s_cap = [m for m in all_metrics if m["name"] == "capacity_tb" and float(m["value"]) >= 2.8]
+    m2_cap = [m for m in all_metrics if m["name"] == "capacity_tb" and 0 < float(m["value"]) < 2.8]
+    e1s_env = [int(m["value"]) for m in all_metrics if m["name"] == "e1s_drives_detected"]
+    m2_env = [int(m["value"]) for m in all_metrics if m["name"] == "m2_drives_detected"]
+    if e1s_cap or e1s_env:
+        e_cnt = len({(m["host"], m["entity"]) for m in e1s_cap}) if e1s_cap else sum(e1s_env)
+        put("整柜清点", "F25", e_cnt, "alert" if e_cnt < exp_trays * 2 else ("warn" if e_cnt < arch["e1s_data_drives_total"] else ""),
+            f"E1.S 数据盘识别 {e_cnt} 块 (整柜理论 {arch['e1s_data_drives_total']} 块)")
+    if m2_cap or m2_env:
+        m_cnt = len({(m["host"], m["entity"]) for m in m2_cap}) if m2_cap else sum(m2_env)
+        put("整柜清点", "F26", m_cnt, "alert" if m_cnt < exp_trays else ("warn" if m_cnt < arch["m2_sys_drives_total"] else ""),
+            f"M.2 系统盘识别 {m_cnt} 块 (整柜理论 {arch['m2_sys_drives_total']} 块)")
+    bmc_ok_hosts = {r["host"] for r in all_results if r["item"] in ("bmc_info.log", "bmc_sdr_pre.log") and r["status"] == "PASS"}
+    if bmc_ok_hosts:
+        b_cnt = len(bmc_ok_hosts)
+        put("整柜清点", "F31", b_cnt, "alert" if b_cnt < exp_trays else ("warn" if b_cnt < arch["compute_trays"] else ""),
+            f"计算托盘 BMC 正常 {b_cnt} 台 (整柜理论 {arch['compute_trays']} 台)")
 
     # Peer medians for slow-card / slow-CPU detection across the rack
     def peer_median(metric_name):
@@ -428,8 +458,10 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
                 put("GPU健康", f"M{row_n}", h)
             if mib is not None:
                 mib_v = float(mib)
-                put("GPU健康", f"D{row_n}", mib_v,
-                    "alert" if mib_v < gpu_min_mib else "", f"{h}/{ent} 可见显存 {mib_v} < {gpu_min_mib} MiB")
+                hl_m = "alert" if mib_v < gpu_min_mib else (
+                       "warn" if mib_v < thr["gpu_visible_mem_min_mib"] else "")
+                put("GPU健康", f"D{row_n}", mib_v, hl_m,
+                    f"{h}/{ent} 可见显存 {mib_v} MiB 低于 GB300 288GB HBM3e 基线 ({max(gpu_min_mib, thr['gpu_visible_mem_min_mib'])} MiB)")
             if nlinks is not None:
                 put("GPU健康", f"E{row_n}", int(nlinks),
                     "alert" if int(nlinks) < peaks["nvlink_links_per_gpu"] else "",
@@ -683,20 +715,34 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
                 put("外部网络", f"L{row_n}", h)
 
     # 11. Sheet `CPU与内存` (rows 9..44 = 18 trays × 2 sockets)
-    cores_per_sock = max(1, int(site.get("cpu_cores", 144)) // max(1, int(site.get("cpu_sockets", 2))))
+    cfg_cores_per_sock = max(1, int(site.get("cpu_cores", 144)) // max(1, int(site.get("cpu_sockets", 2))))
     for h, t_idx in host_idx.items():
         cpu_fail = any(r["host"] == h and r["_mod"] in ("05_cpu", "06_memory")
                        and r["item"] == "stress.log" and r["status"] == "FAIL" for r in all_results)
         edac_d = int(find_metric("edac_ue_delta", h, "tray") or 0)
+        det_cores = find_metric("cpu_cores_detected", h, "tray")
+        det_socks = find_metric("cpu_sockets_detected", h, "tray") or int(site.get("cpu_sockets", 2))
+        det_mem_gib = find_metric("mem_total_gib", h, "tray")
+        cores_per_sock = (int(det_cores) // max(1, int(det_socks))) if det_cores else cfg_cores_per_sock
+        if det_mem_gib is not None:
+            soc_gib = float(det_mem_gib) / max(1, int(det_socks))
+            nom_gb = 480 if 430 <= soc_gib <= 520 else int(round(soc_gib))
+        else:
+            nom_gb = 480
+        hl_core = "alert" if cores_per_sock < cfg_cores_per_sock else (
+                  "warn" if cores_per_sock != arch["cores_per_cpu"] else "")
+        hl_mem = "alert" if nom_gb < 430 else ("warn" if nom_gb != arch["host_mem_gb_per_cpu"] else "")
         for s in range(min(2, int(site.get("cpu_sockets", 2)))):
             row_n = 9 + t_idx * 2 + s
             ent = f"CPU{s}"
             fma = find_metric("single_core_fp64_fma_gops", h, ent)
             triad = find_metric("local_triad_gbs", h, ent)
             rem_triad = find_metric("remote_triad_gbs", h, ent)
-            if fma is not None or triad is not None:
-                put("CPU与内存", f"C{row_n}", cores_per_sock)
-                put("CPU与内存", f"D{row_n}", 480)
+            if fma is not None or triad is not None or det_cores is not None:
+                put("CPU与内存", f"C{row_n}", cores_per_sock, hl_core,
+                    f"{h}/{ent} 在线核数 {cores_per_sock} 与 Grace 理论 {arch['cores_per_cpu']} 核不一致")
+                put("CPU与内存", f"D{row_n}", nom_gb, hl_mem,
+                    f"{h}/{ent} 单路内存 {nom_gb} GB 与 Grace 理论 {arch['host_mem_gb_per_cpu']} GB 不一致")
                 if fma is not None:
                     v = float(fma)
                     hl = "alert" if (v < thr["grace_fma_alert_min_gops"] or (med_fma and v < med_fma * 0.90)) else (
