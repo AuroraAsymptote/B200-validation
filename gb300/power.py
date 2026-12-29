@@ -11,7 +11,7 @@ import time
 from urllib.parse import urlsplit
 import http.client
 
-import checks as ck
+from gb300 import checks as ck
 
 HEAD = "mut_headnode"
 
@@ -26,7 +26,7 @@ def _cpu_temp_max_c(text):
 
 
 def snapshot(run, h, phase):
-    from modules import bash
+    from gb300.modules import bash
     g_cnt = run.gpus_per_tray
     expected_gpus = set(range(g_cnt))
     def limits(t):
@@ -208,20 +208,22 @@ def monitor_meter(run, meter, stop, index):
 def _record_dmon_metrics(run, h, label, prefix):
     path = run.folder(h) / label
     if not path.is_file():
-        return
+        return {}
     try:
-        for gpu, st in ck.dmon_stats(path, gpus_per_tray=run.gpus_per_tray).items():
+        stats = ck.dmon_stats(path, gpus_per_tray=run.gpus_per_tray)
+        for gpu, st in stats.items():
             ent = f"GPU{gpu}"
             run.metric("05_power_burnin", h, ent, f"{prefix}_power_avg_w", st["power_avg_w"], "W",
                        note=f"peak={st['power_peak_w']}W busy={st['busy_samples']}/{st['samples']}")
             run.metric("05_power_burnin", h, ent, f"{prefix}_temp_gpu_max_c", st["temp_gpu_max_c"], "C",
                        note=f"hbm_max={st['temp_hbm_max_c']}C sm_avg={st['sm_clock_avg_mhz']}MHz thr={st['throttle_events']}")
+        return stats
     except Exception:
-        pass
+        return {}
 
 
 def stress(run, is_power):
-    from modules import diag, mndiag
+    from gb300.modules import diag, mndiag, stored
     g_cnt = run.gpus_per_tray
     if is_power:
         with Watch(run, "targeted_dmon.log", 11400) as ready:
@@ -269,8 +271,38 @@ def stress(run, is_power):
             stop.set()
             for worker in workers:
                 worker.join()
+    prefix = "power" if is_power else "burnin"
+    total_avg_w = 0.0
+    total_peak_w = 0.0
+    max_gpu_c = 0.0
+    max_hbm_c = 0.0
+    max_cpu_c = 0.0
+    total_thr = 0
+    loaded_gpus = 0
     for h in run.online:
         run.add(h, label, ck.evaluate(
             lambda p: ck.dmon(p, run.seconds, run.site, is_power, gpus_per_tray=g_cnt),
             run.folder(h)/label), evidence=label)
-        _record_dmon_metrics(run, h, label, "power" if is_power else "burnin")
+        st_map = _record_dmon_metrics(run, h, label, prefix)
+        for st in st_map.values():
+            total_avg_w += st["power_avg_w"]
+            total_peak_w += st["power_peak_w"]
+            max_gpu_c = max(max_gpu_c, st["temp_gpu_max_c"])
+            max_hbm_c = max(max_hbm_c, st["temp_hbm_max_c"])
+            total_thr += st["throttle_events"]
+            if st["busy_samples"] >= max(1, run.seconds * 0.8):
+                loaded_gpus += 1
+        c_max = _cpu_temp_max_c(stored(run, h, "cpu_temp_pre.log") + "\n" + stored(run, h, "cpu_temp_post.log"))
+        if c_max is not None:
+            max_cpu_c = max(max_cpu_c, c_max)
+    if total_avg_w > 0:
+        run.metric("05_power_burnin", HEAD, "rack", f"{prefix}_gpu_total_avg_kw", round(total_avg_w / 1000.0, 3), "kW")
+        run.metric("05_power_burnin", HEAD, "rack", f"{prefix}_gpu_total_peak_kw", round(total_peak_w / 1000.0, 3), "kW")
+        run.metric("05_power_burnin", HEAD, "rack", f"{prefix}_gpu_temp_max_c", max_gpu_c, "C")
+        run.metric("05_power_burnin", HEAD, "rack", f"{prefix}_hbm_temp_max_c", max_hbm_c, "C")
+        run.metric("05_power_burnin", HEAD, "rack", f"{prefix}_thermal_throttle_events", total_thr)
+        if max_cpu_c > 0:
+            run.metric("05_power_burnin", HEAD, "rack", f"{prefix}_cpu_temp_max_c", max_cpu_c, "C")
+        if not is_power:
+            run.metric("01_rack_joint", HEAD, "rack", "sustained_loaded_gpus", loaded_gpus)
+            run.metric("01_rack_joint", HEAD, "rack", "sustained_load_hours", round(run.seconds / 3600.0, 2), "h")

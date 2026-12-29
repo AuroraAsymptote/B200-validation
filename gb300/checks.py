@@ -12,6 +12,104 @@ LINKS = {(i, j) for i in GPUS for j in range(18)}
 NUM = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
 
+def nvswitch_health(text):
+    """Score NVOS `nv show system health` output conservatively."""
+    if not text.strip():
+        return "INCOMPLETE", "NVSwitch 健康输出为空"
+    bad = [s.strip() for s in text.splitlines()
+           if re.search(r"\b(not[_ ]ok|critical|fault|failed|degraded|unhealthy)\b", s, re.I)]
+    if bad:
+        return "FAIL", f"交换托盘异常: {bad[0][:160]}"
+    return "PASS", "NVSwitch 系统健康检查正常"
+
+
+def ib_counters_delta(before, after):
+    """Compare pre/post InfiniBand/RoCE port counters (rate, link_downed, fec_err)."""
+    def parse(text):
+        ports = {}
+        for line in text.splitlines():
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 5:
+                continue
+            port_id = parts[0]
+            kv = {}
+            for item in parts[1:]:
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            rate_m = re.search(r"([\d.]+)", kv.get("rate", ""))
+            down = int(kv["link_downed"]) if kv.get("link_downed", "").isdigit() else None
+            fec = int(kv["fec_err"]) if kv.get("fec_err", "").isdigit() else None
+            ports[port_id] = {
+                "rate_gbps": float(rate_m[1]) if rate_m else None,
+                "state": kv.get("state", ""),
+                "link_downed": down,
+                "fec_err": fec,
+            }
+        return ports
+    pre_p, post_p = parse(before), parse(after)
+    if not pre_p or not post_p:
+        return ("SKIP", "无 InfiniBand/RoCE sysfs 端口计数"), []
+    metrics = []
+    down_inc = []
+    for pid, cur in sorted(post_p.items()):
+        old = pre_p.get(pid, {})
+        d_down = (cur["link_downed"] - old["link_downed"]
+                  if cur["link_downed"] is not None and old.get("link_downed") is not None else 0)
+        d_fec = (cur["fec_err"] - old["fec_err"]
+                 if cur["fec_err"] is not None and old.get("fec_err") is not None else 0)
+        if d_down > 0:
+            down_inc.append(f"{pid}(+{d_down})")
+        metrics.append({
+            "port": pid,
+            "rate_gbps": cur["rate_gbps"],
+            "state": cur["state"],
+            "link_downed_delta": d_down,
+            "fec_err_delta": d_fec,
+        })
+    if down_inc:
+        return ("FAIL", f"测试期间发生网卡掉链 {', '.join(down_inc)}"), metrics
+    return ("PASS", f"{len(metrics)} 端口无掉链增量"), metrics
+
+
+def bandwidth_matrix_summary(text, name, size):
+    """Return aggregate directed-pair counts and mean/min/P5 bandwidth for Sheet 01."""
+    matrices, err = _parse_bandwidth_matrices(text, [name], size)
+    if err or not matrices:
+        return None
+    matrix = matrices[name]
+    total_pairs = size * (size - 1) if "device_to_device" in name else size
+    valid = []
+    failed = 0
+    if "device_to_device" in name:
+        for i, row in enumerate(matrix):
+            for j, v in enumerate(row):
+                if i == j:
+                    continue
+                try:
+                    valid.append(number(v, positive=True))
+                except (ValueError, TypeError):
+                    failed += 1
+    else:
+        for row in matrix:
+            for v in row:
+                if v == "N/A":
+                    continue
+                try:
+                    valid.append(number(v, positive=True))
+                except (ValueError, TypeError):
+                    failed += 1
+    if not valid:
+        return {"valid_pairs": 0, "failed_pairs": total_pairs, "mean_gbs": 0.0, "min_gbs": 0.0, "p5_gbs": 0.0}
+    return {
+        "valid_pairs": len(valid),
+        "failed_pairs": max(failed, total_pairs - len(valid)),
+        "mean_gbs": round(statistics.mean(valid), 2),
+        "min_gbs": round(min(valid), 2),
+        "p5_gbs": round(percentile(valid, 5), 2),
+    }
+
+
 def strip_ansi(text):
     return re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text)
 

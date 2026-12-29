@@ -1,8 +1,13 @@
 # Local configuration and reference material
 /hosts.txt
 /site.json
+/configs/hosts.txt
+/configs/site.json
 /.env
 /.local/
+
+# Offline software & container bundle
+/offline_bundle/
 
 # Acceptance reports and deployment archive
 /reports/

@@ -18,8 +18,12 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 
-import checks as ck
-import modules
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gb300 import checks as ck
+from gb300 import modules
 
 HEAD = "mut_headnode"
 MODULES = ("00_env", "01_gpu", "02_comm_nvlink", "03_power", "04_burnin_12h",
@@ -46,6 +50,10 @@ DEFAULTS = {
     "spread_percent": 3,
     "median_ratio_gpu": 0.95,
     "median_ratio_host": 0.90,
+    "hpl_single_tray": True,
+    "hpl_single_n": 221184,
+    "hpl_single_nprow": 2,
+    "hpl_single_npcol": 2,
     "hpl_n": 884736,
     "hpl_nb": 2048,
     "hpl_type": "FP16",
@@ -64,6 +72,7 @@ DEFAULTS = {
     "network": [],
     "meters": [],
     "switches": [],
+    "nmx_url": "",
     "cutlass_bin": "cutlass_profiler",
     "gemm_rounds": 3,
     "kernels": {},
@@ -91,7 +100,8 @@ def parse_size_bytes(text):
 
 def load_site(path):
     site = DEFAULTS.copy()
-    if not path.exists() and path != Path(__file__).resolve().with_name("site.json"):
+    default_paths = {REPO_ROOT / "configs" / "site.json", REPO_ROOT / "site.json"}
+    if not path.exists() and path not in default_paths:
         raise ValueError(f"指定配置文件不存在 {path}")
     if path.exists():
         overrides = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -128,6 +138,10 @@ def load_site(path):
             raise ValueError("请使用无凭据、无查询参数的 HTTPS 传感器地址，检查 fields")
     if any(not isinstance(k, str) for k in site["switches"]):
         raise ValueError("switches 应为主机名或 IP")
+    if site["nmx_url"]:
+        nmx = urlsplit(site["nmx_url"])
+        if nmx.scheme != "https" or not nmx.hostname or nmx.username is not None or nmx.query or nmx.fragment:
+            raise ValueError("nmx_url 须为无内嵌凭据、无查询参数的 HTTPS 地址")
     for entry in site["fio_dirs"]:
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not entry["path"].startswith("/"):
             raise ValueError("fio_dirs 每项需为含绝对路径 path 的对象")
@@ -167,7 +181,7 @@ class Run:
 
     def __init__(self, module, seconds, hosts, site):
         self.module, self.seconds, self.hosts, self.site = module, seconds, hosts, site
-        self.script_dir = Path(__file__).resolve().parent
+        self.script_dir = REPO_ROOT
         self.user = os.environ["SSH_USER"]
         self.hpc = os.environ["HPC_BENCH_DIR"]
         self.dcgm = Path(os.environ["DCGM_LOG_DIR"])
@@ -175,8 +189,10 @@ class Run:
             raise ValueError("请检查 SSH_USER / HPC_BENCH_DIR")
         self.started = stamp()
         self.name = f"gb300_{module}_" + dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        self.root = Path(os.environ["LOG_BASE"]).resolve() / self.name
+        self.log_base = Path(os.environ["LOG_BASE"]).resolve()
+        self.root = self.log_base / module / self.name
         self.report = Path(os.environ["REPORT_DIR"]).resolve()
+        self.module_report = self.report / module
         self.head = self.root / HEAD
         self.hostfile = self.root / "hosts.txt"
         self.online = []
@@ -206,7 +222,7 @@ class Run:
     def prepare(self):
         self.root.mkdir(parents=True, exist_ok=False)
         self.head.mkdir()
-        self.report.mkdir(parents=True, exist_ok=True)
+        self.module_report.mkdir(parents=True, exist_ok=True)
         (self.root / "trays").mkdir()
         for host in self.hosts:
             self.folder(host).mkdir(parents=True)
@@ -374,7 +390,7 @@ class Run:
                 if r["status"] != "PASS" or r["detail"] != "已采集":
                     flag = "选测 " if r["optional"] else ""
                     print(f"{flag}{r['host']} {r['item']} {r['status']} {r['detail']}", file=f)
-        dest = self.report / self.name
+        dest = self.module_report / self.name
         tmp = dest.with_suffix(".tar.gz.part")
         with tarfile.open(tmp, "w:gz", compresslevel=2) as tar:
             for path in self.root.iterdir():
@@ -383,9 +399,9 @@ class Run:
         tmp.replace(dest.with_suffix(".tar.gz"))
         for ext in ("txt", "csv", "json"):
             dest.with_suffix("." + ext).write_bytes((self.root / f"summary.{ext}").read_bytes())
-        (self.report / f"{self.name}_metrics.csv").write_bytes(
+        (self.module_report / f"{self.name}_metrics.csv").write_bytes(
             (self.root / "checklist_metrics.csv").read_bytes())
-        print(f"归档 {dest}.tar.gz\n初筛 {dest}.txt\n指标 {self.report}/{self.name}_metrics.csv",
+        print(f"归档 {dest}.tar.gz\n初筛 {dest}.txt\n指标 {self.module_report}/{self.name}_metrics.csv",
               flush=True)
         return 130 if self.cancel.is_set() else (0 if status == "PASS" else 1)
 
@@ -407,7 +423,7 @@ def main():
         run.prepare()
         if os.name == "posix":
             import fcntl
-            guard = (run.root.parent / ".gb300.lock").open("a")
+            guard = (run.log_base / ".gb300.lock").open("a")
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
             signal.signal(sig, lambda *_: run.cancel.set())
