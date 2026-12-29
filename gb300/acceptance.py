@@ -344,7 +344,7 @@ class Run:
                 "-o", "ServerAliveCountMax=3", f"{self.user}@{host}", shlex.join(args)]
 
     def cmd(self, host, file, args, check=ck.collected, limit=120, *, optional=False,
-            allow_skip=False, cwd=None, binary=False, supervised=False):
+            allow_skip=False, cwd=None, binary=False, supervised=False, check_stderr=False):
         """Stream stdout and stderr separately, never via a pipeline that hides exit codes."""
         if self.cancel.is_set():
             return ""
@@ -404,7 +404,9 @@ class Run:
                 hint = err_text.splitlines()[-1][:120]
                 result = ("SKIP", f"跳过（{hint}）")
         else:
-            result = ck.evaluate(check, path if binary else raw)
+            # HPC launchers can put communication diagnostics on stderr. Keep both archives intact.
+            evidence = raw + "\n" + err_text if check_stderr and err_text else raw
+            result = ck.evaluate(check, path if binary else evidence)
         self.add(host, file, result, rc=rc, elapsed=elapsed, evidence=file, optional=optional)
         return raw if rc == 0 and not reason else ""
 

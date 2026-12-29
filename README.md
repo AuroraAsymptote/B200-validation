@@ -53,5 +53,6 @@ bash run_gb300.sh --pack "reports/session_$SESSION_ID"
 `reports/session_<编号>/` 下包含分模块日志包、`run_data.json`、`metrics.csv`、硬件清册、Excel、Markdown 和文本报告。先看总结报告中的 **硬件实测覆盖**，再对照逐项判定。只有十个模块证据齐全且通过，自动总评才可能为 `PASS`。人工验收项须另行核签。
 
 - `--report` 重新汇总，`--pack` 同时生成归档和 SHA256。Excel 的未知测量留空。人工修改过的工作簿会原样保留，程序另存自动更新版。
+- 排查集合通信和 HPL-MxP 时，请同时查看对应的 `.log` 和 `.log.stderr`。更新解析器后，`--report` 仍会沿用历史判定。需要更新验收结论时，请复测受影响的模块。
 - `--unit-test` 在 Linux 运行离线回归，不依赖整柜。模拟回归只能验证测试逻辑。实际硬件结论必须来自目标机柜的原始数据。
 - [站点模板](configs/site.example.json) · [理论值与复核线](configs/gb300_theoretical_specs.json) · [验收表模板](configs/gb300_acceptance_checklist_template.xlsx)

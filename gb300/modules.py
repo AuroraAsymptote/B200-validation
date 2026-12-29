@@ -419,7 +419,6 @@ def burnin_verify(run):
     run.parallel("逐卡 GEMM 正确性复验", lambda h: gemm(run, h, "check", {}))
     if run.status() != "PASS":
         return
-    wrong_total = 0
     checked_ops = 0
     for op in ("allreduce", "alltoall"):
         nccl_args = mpi(run, "microbenchmarks/nccl_tests.sh",
@@ -427,23 +426,11 @@ def burnin_verify(run):
                         run.total_gpus, with_gpu_affinity=False)
         nccl_args[1:1] = nccl_env(run, run.total_gpus)
         def post_nccl_check(t, op_name=op):
-            nonlocal wrong_total, checked_ops
-            cleaned = "\n".join(s for s in t.splitlines()
-                                if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
-            if re.search(r"#wrong\s*=\s*[1-9]|out of bounds values\s*:\s*[1-9]|NCCL WARN|FAILED", cleaned, re.I):
-                wrong_total += 1
-                return "FAIL", f"烤机后 NCCL {op_name} 校验失败"
-            if not re.search(r"out of bounds values\s*:\s*0\b", cleaned, re.I):
-                return "INCOMPLETE", "缺少通信校验结尾"
-            rows = ck.nccl_table(cleaned)
-            if not rows or any(r["oop_wrong"] != 0 or (r["ip_wrong"] not in (None, 0)) for r in rows):
-                wrong_total += 1
-                return "FAIL", f"烤机后 NCCL {op_name} #wrong 非零或数据缺失"
-            if not any(0 <= 2**30 - r["size_bytes"] < max(256, run.total_gpus * 16) for r in rows):
-                return "INCOMPLETE", "未到达 1 GiB"
-            status = score_collective(cleaned, run.total_gpus, op_name, 2**30, run)
+            nonlocal checked_ops
+            status = score_collective(t, run.total_gpus, op_name, 2**30, run)
             if status[0] != "PASS":
                 return status
+            rows = ck.nccl_table(t)
             checked_ops += 1
             peak = max(max(r["oop_busbw"], r["ip_busbw"]) for r in rows)
             run.metric("05_power_burnin", HEAD, f"{run.total_gpus}GPU_post_nccl",
@@ -453,9 +440,9 @@ def burnin_verify(run):
                 _hpc_wrap(run, nccl_args, run.total_gpus)
                 if himg else bash('[[ -x "$1/microbenchmarks/nccl_tests.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
                                   run.hpc, *nccl_args),
-                post_nccl_check, 600, optional=False, allow_skip=True)
+                post_nccl_check, 600, allow_skip=True, check_stderr=True)
     if checked_ops == 2:
-        run.metric("05_power_burnin", HEAD, "rack", "burnin_collective_wrong_count", wrong_total)
+        run.metric("05_power_burnin", HEAD, "rack", "burnin_collective_wrong_count", 0)
 
 
 def debug(run, h):
@@ -492,20 +479,17 @@ def mndiag(run, plugin, tag, params, budget):
         doc = json.loads(raw)
         root = doc.get("DCGM Diagnostic") or doc.get("DCGM GPU Diagnostic") or doc
         test = root["test_categories"][0]["tests"][0]
-        by_name = {n["hostname"]: n["host_id"] for n in root["hosts"]}
+        nodes = root.get("hosts") or doc["hosts"]
+        by_name = {n["hostname"]: n["host_id"] for n in nodes}
         for h in run.hosts:
             rows = [r for r in test.get("results", []) if h in by_name and r["host_id"] == by_name[h]
                     and (r.get("entity_group_id") == 1 or r.get("entity_group","").lower() == "gpu")]
             file = tag+".entities.json"
             (run.folder(h)/file).write_text(json.dumps(rows, indent=2), encoding="utf-8")
-            states = {r["entity_id"]: r["status"] for r in rows}
-            if any(str(s).lower() in ("fail", "failed") for s in states.values()):
-                state = "FAIL"
-            elif set(states) != expected_gpus or len(rows) != g_cnt:
+            states = {int(r["entity_id"]): r["status"] for r in rows}
+            state = ck.worst(ck.diag_status(r) for r in rows)
+            if state not in ("FAIL", "ERROR") and (set(states) != expected_gpus or len(rows) != g_cnt):
                 state = "INCOMPLETE"
-            else:
-                state = ck.worst({"pass": "PASS", "skip": "SKIP", "not run": "SKIP"}.get(
-                    str(s).lower(), "INCOMPLETE") for s in states.values())
             run.add(h, tag, (state, str(states)), evidence=file)
     except (KeyError, IndexError, TypeError, AttributeError, ValueError):
         for h in run.hosts:
@@ -677,7 +661,8 @@ exit "$rc"
         return
     def summary(t):
         rank_proof(raw, run, g_cnt, h)
-        if re.search(r"\b(failed|incorrect|mismatch)\b|(?:errors?|drops?)\s*[:=]\s*[1-9]", t+"\n"+raw, re.I):
+        if re.search(r"\b(failed|incorrect|mismatch|not passed)\b|(?:errors?|drops?)\s*[:=]\s*[1-9]|\b[1-9]\d* errors?\b",
+                     t+"\n"+raw, re.I):
             return "FAIL", "GEMM 错误或掉速"
         blocks = t.split("===== GPU ")[1:]
         if ([b.split()[0] for b in blocks] != [str(g) for g in range(g_cnt)]):
@@ -689,7 +674,7 @@ exit "$rc"
                 if not info or not re.search(r"\b(passed|no errors?|0 errors?|errors?\s*[:=]\s*0)\b", info, re.I):
                     return "INCOMPLETE", f"GPU{g} 正确性摘要需复核"
             else:
-                found = re.search(r"\bmean\b[^\d\n]*("+ck.NUM+r")", info, re.I)
+                found = re.search(r"(?im)^\s*mean\s*[:=]\s*("+ck.NUM+r")(?=\s|$)", info)
                 if not found:
                     return "INCOMPLETE", "未识别平均算力"
                 val = ck.number(found[1], True)
@@ -739,6 +724,7 @@ if [[ -d "$hpc_dir" ]]; then
 fi
 if [[ -n "$himg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1; then
     exec docker run --pull=never --rm -v "$(dirname "$out"):$(dirname "$out"):ro" -w /workspace "$himg" bash -c '
+        set -e
         out=$1; n_gpu=$2; shift 2
         for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_results.sh ./gemm_parse_results.sh; do
             if [[ -x $parser ]]; then
@@ -849,7 +835,8 @@ def gpu(run):
                         doc = json.loads(t)
                         size = min(int(mnk), 8192) if label == "fp64" else int(mnk)
                         if (doc["uuid"] != uuids[g] or doc["dtype"] != label or doc["shape"] != [size]*3
-                                or not doc["verified"] or len(doc["sample_max_abs_errors"]) != rounds+1
+                                or doc["verified"] is not True or len(doc["sample_max_abs_errors"]) != rounds+1
+                                or any(ck.number(v) < 0 for v in doc["sample_max_abs_errors"])
                                 or len(doc["round_tflops"]) != rounds):
                             return "FAIL", "GEMM 设备、规格或数值校验不符"
                         per_round = [ck.number(v, positive=True) for v in doc["round_tflops"]]
@@ -916,9 +903,11 @@ fi
                 return "INCOMPLETE", "GPU STREAM 设备标识缺失或重复"
             vals = []
             for idx, _, body in blocks:
-                triads = re.findall(r"(?im)^\s*Triad:\s*([\d.]+)", body)
-                if len(triads) != 1 or re.search(r"failed|validation error", body, re.I):
-                    return "FAIL", f"GPU{idx} STREAM 输出异常"
+                triads = re.findall(r"(?im)^\s*Triad:\s*(" + ck.NUM + r")(?=\s|$)", body)
+                if re.search(r"failed|validation error", body, re.I):
+                    return "FAIL", f"GPU{idx} STREAM 校验失败"
+                if len(triads) != 1:
+                    return "INCOMPLETE", f"GPU{idx} STREAM Triad 缺失或重复"
                 tbs = ck.number(triads[0], True) / 1e6
                 vals.append(tbs)
                 run.metric("06_gpu_compute", h, f"GPU{idx}", "hbm_stream_triad_tbs", round(tbs, 4), "TB/s")
@@ -987,26 +976,19 @@ fi
         def run_tray_hpl(h):
             def score_tray_hpl(t):
                 hpl_proof(t, run, h)
-                plain = ck.strip_ansi(t)
-                cleaned = "\n".join(s for s in plain.splitlines()
-                                    if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
-                if re.search(r"\bFAILED\b|residual.*fail", cleaned, re.I):
-                    return "FAIL", "单托盘 HPL-MxP 残差校验失败"
-                if not re.search(r"\bPASSED\b", cleaned):
-                    return "INCOMPLETE", "未找到 PASSED"
-                mxp = re.search(r"(?m)^\s*GFLOPS\s*=\s*(" + ck.NUM + r"),\s*per GPU\s*=\s*(" + ck.NUM + r")", cleaned)
-                if mxp:
-                    tf = ck.number(mxp[1], True) / 1e3
-                    tray_hpl[h] = tf
-                    run.metric("06_gpu_compute", h, "tray", "hpl_mxp_tray_tflops", round(tf, 2), "TFLOP/s")
-                    return "PASS", f"单托盘 HPL-MxP {tf:.1f} TFLOP/s"
-                return "INCOMPLETE", "缺少 HPL-MxP 性能摘要"
+                error, mxp, _ = ck.hpl_summary(t)
+                if error:
+                    return error
+                tf = mxp[0] / 1e3
+                tray_hpl[h] = tf
+                run.metric("06_gpu_compute", h, "tray", "hpl_mxp_tray_tflops", round(tf, 2), "TFLOP/s")
+                return "PASS", f"单托盘 HPL-MxP {tf:.1f} TFLOP/s"
             hpl_tray_args = mpi(run, "hpl-mxp.sh", hpl_args(run.site, tray=True), g_cnt)
             run.cmd(h, f"gpu_{g_cnt}_hpl_mxp_tray.log",
                     _hpc_wrap(run, hpl_tray_args, g_cnt) if himg else
                     bash('[[ -x "$1/hpl-mxp.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
                          run.hpc, *hpl_tray_args),
-                    score_tray_hpl, 3600, optional=True, allow_skip=True)
+                    score_tray_hpl, 3600, optional=True, allow_skip=True, check_stderr=True)
         run.parallel("单托盘 HPL-MxP 一致性核查", run_tray_hpl)
         if len(tray_hpl) == run.trays:
             spread(run, "HPL_MxP_Tray", tray_hpl, run.trays, run.site["median_ratio_gpu"])
@@ -1014,42 +996,31 @@ fi
     run.log("整柜 HPL-MxP")
     def hpl(t, tag_suffix=""):
         hpl_proof(t, run, fp8=bool(tag_suffix))
-        plain = ck.strip_ansi(t)
-        cleaned = "\n".join(s for s in plain.splitlines()
-                            if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
-        if re.search(r"\bFAILED\b|residual.*fail", cleaned, re.I):
-            return "FAIL", "残差校验失败"
-        if not re.search(r"\bPASSED\b", cleaned):
-            return "INCOMPLETE", "未找到 PASSED"
-        if not re.search(r"(?i)(?:residual|Ax\s*-\s*b|norm.*?Ax)", cleaned):
-            return "INCOMPLETE", "缺少 HPL-MxP 残差记录"
-        mxp = re.search(r"(?m)^\s*GFLOPS\s*=\s*(" + ck.NUM + r"),\s*per GPU\s*=\s*(" + ck.NUM + r")", cleaned)
-        lu = re.search(r"(?m)^\s*LU GFLOPS\s*=\s*(" + ck.NUM + r"),\s*per GPU\s*=\s*(" + ck.NUM + r")", cleaned)
-        if mxp:
-            if not tag_suffix:
-                run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_residual_passed", 1)
-            pf = ck.number(mxp[1], True) / 1e6
-            pg = ck.number(mxp[2], True) / 1e3
-            run.metric("01_rack_joint", HEAD, "rack", f"hpl_mxp{tag_suffix}_pflops", round(pf, 4), "PFLOP/s",
-                       note=f"per_gpu={pg:.2f} TFLOP/s")
-            lu_note = ""
-            if lu:
-                lu_pf = ck.number(lu[1], True) / 1e6
-                lu_pg = ck.number(lu[2], True) / 1e3
-                run.metric("01_rack_joint", HEAD, "rack", f"hpl_mxp{tag_suffix}_lu_pflops", round(lu_pf, 4),
-                           "PFLOP/s", note=f"per_gpu={lu_pg:.2f} TFLOP/s")
-                lu_note = f"，LU {lu_pf:.3f} PFLOP/s ({lu_pg:.1f} TFLOP/s/卡)"
-            return "PASS", f"残差通过 HPL-MxP {pf:.3f} PFLOP/s ({pg:.1f} TFLOP/s/卡){lu_note}"
-        return "INCOMPLETE", "缺少整柜 HPL-MxP 性能摘要"
+        error, mxp, lu = ck.hpl_summary(t)
+        if error:
+            return error
+        if not tag_suffix:
+            run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_residual_passed", 1)
+        pf, pg = mxp[0] / 1e6, mxp[1] / 1e3
+        run.metric("01_rack_joint", HEAD, "rack", f"hpl_mxp{tag_suffix}_pflops", round(pf, 4), "PFLOP/s",
+                   note=f"per_gpu={pg:.2f} TFLOP/s")
+        lu_note = ""
+        if lu:
+            lu_pf, lu_pg = lu[0] / 1e6, lu[1] / 1e3
+            run.metric("01_rack_joint", HEAD, "rack", f"hpl_mxp{tag_suffix}_lu_pflops", round(lu_pf, 4),
+                       "PFLOP/s", note=f"per_gpu={lu_pg:.2f} TFLOP/s")
+            lu_note = f"，LU {lu_pf:.3f} PFLOP/s ({lu_pg:.1f} TFLOP/s/卡)"
+        return "PASS", f"残差通过 HPL-MxP {pf:.3f} PFLOP/s ({pg:.1f} TFLOP/s/卡){lu_note}"
     run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp.log",
             _hpc_wrap(run, mpi(run, "hpl-mxp.sh", hpl_args(run.site), run.total_gpus), run.total_gpus),
-            lambda t: hpl(t, ""), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True)
+            lambda t: hpl(t, ""), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
+            allow_skip=True, check_stderr=True)
     if run.site.get("hpl_extra_fp8") and run.site["hpl_type"] != "FP8":
         run.log("整柜 HPL-MxP (FP8 极限算力)")
         run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp_fp8.log",
                 _hpc_wrap(run, mpi(run, "hpl-mxp.sh", hpl_args(run.site, fp8=True), run.total_gpus), run.total_gpus),
                 lambda t: hpl(t, "_fp8"), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
-                optional=True, allow_skip=True)
+                optional=True, allow_skip=True, check_stderr=True)
     run.parallel("DCGM Level 4", lambda h: diag(run, h, "4", "gpu_diag_r4.json"))
 
 
@@ -1062,6 +1033,7 @@ def nccl_env(run, n):
 
 
 def score_collective(text, n, op, size, run=None, host=HEAD, scaleout=False):
+    text = ck.strip_ansi(text)
     result = ck.nccl(text, n, max_bytes=size, op=op, min_bytes=2**23 if scaleout else 8)
     if result[0] != "PASS":
         return result
@@ -1074,11 +1046,11 @@ def score_collective(text, n, op, size, run=None, host=HEAD, scaleout=False):
     if len(ranks) != n or actual != mapped:
         return "INCOMPLETE", f"NCCL {n} 个 rank 与现场 GPU 映射不符"
     if scaleout:
-        if re.search(r"\bMNNVL 1\b|NET/Socket\s*:", text):
+        if re.search(r"\bMNNVL (?:1|enabled)\b|NET/Socket\s*:|Using network Socket\b", text, re.I):
             return "FAIL", "外部 RDMA 测试误用 MNNVL 或 Socket"
         devices = {r["device"] for r in run.site["network"] if r["kind"] == "rdma"}
-        used = set(re.findall(r"NET/IB.*?\b(mlx5_\d+):\d+", text))
-        used.update(re.findall(r"\[\d+\](mlx5_\d+):\d+", text))
+        used = {dev for line in text.splitlines() if "NET/IB" in line
+                for dev in re.findall(r"\b(mlx5_\d+):\d+", line)}
         if not devices <= used or not re.search(r"Using network IB\b", text):
             return "INCOMPLETE", "四轨 RDMA 或 NCCL IB 网络未确认"
         return result
@@ -1087,7 +1059,8 @@ def score_collective(text, n, op, size, run=None, host=HEAD, scaleout=False):
             return "FAIL", "MNNVL 未启用"
         if not re.search(rf"\bnRanks {n}\b.*\bMNNVL 1\b|\bMNNVL enabled\b", text, re.I):
             return "INCOMPLETE", "缺少 NCCL MNNVL 启用证据"
-        if op == "allreduce" and not re.search(r"(?i)\b[1-9]\d* nvls channels\b", text):
+        if op == "allreduce" and (not re.search(r"\b[1-9]\d* nvls channels\b", text, re.I)
+                                  or re.search(r"\b0 nvls channels\b", text, re.I)):
             return "INCOMPLETE", "NVLS 通道未确认"
     if op == "allreduce":
         refs = {4: (681.03, 685.19), 8: (838.38, 841.63), 64: (897.52, 930.48), 72: (883.45, 918.77)}
@@ -1149,7 +1122,7 @@ def comm(run):
                 raw = run.cmd(h, f"comm_nccl_{n}_{op}.log", args,
                               lambda t: score_collective(t, n, op, max_bytes, run, h), 3600,
                               cwd=run.hpc if (h == HEAD and os.path.isdir(run.hpc)) else None,
-                              allow_skip=True)
+                              allow_skip=True, check_stderr=True)
                 if raw:
                     vm = re.search(r"NCCL version\s+([\d.]+[^\s,]*)", raw)
                     if vm and not nccl_ver_seen:
@@ -1158,7 +1131,11 @@ def comm(run):
                     if n == run.total_gpus and run.records[-1]["status"] == "PASS":
                         core_ops_ok.add(op)
                     align = max(n * 16, 256)
-                    for row in ck.nccl_table(raw):
+                    try:
+                        rows = ck.nccl_table(raw)
+                    except ValueError:
+                        return  # The scorer already recorded the malformed table.
+                    for row in rows:
                         for tag, target in (("1G", 2**30), ("2G", 2**31), ("4G", 2**32),
                                             ("8G", 2**33), ("16G", 2**34)):
                             if 0 <= target - row["size_bytes"] < align:
@@ -1178,14 +1155,13 @@ def comm(run):
         run.cmd(HEAD, f"comm_nccl_{run.total_gpus}_{extra_op}.log",
                 _hpc_wrap(run, ex_args, run.total_gpus),
                 lambda t: score_collective(t, run.total_gpus, extra_op, max_bytes, run), 3600,
-                cwd=run.hpc if os.path.isdir(run.hpc) else None, optional=True, allow_skip=True)
+                cwd=run.hpc if os.path.isdir(run.hpc) else None, optional=True, allow_skip=True, check_stderr=True)
     if core_ops_ok:
         run.metric("01_rack_joint", HEAD, "rack", "nccl_core_ops_recorded", len(core_ops_ok))
     def nvshmem(t):
         rank_proof(t, run, run.total_gpus)
-        cleaned = "\n".join(s for s in t.splitlines()
-                            if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
-        if re.search(r"timed? ?out|\berror\b|\bfailed\b", cleaned, re.I):
+        cleaned = ck.hpc_output(t)
+        if re.search(r"timed? ?out|\berror\b|\bfailed\b|NCCL\s+WARN\b", cleaned, re.I):
             return "FAIL", "NVSHMEM 超时或错误"
         if re.search(r"(?im)^\s*#?\s*all[_ -]?to[_ -]?all\b|^#\s*alltoall_device\b", cleaned):
             # Device tables contain scope + latency, or latency + min/max (v2).
@@ -1209,7 +1185,7 @@ def comm(run):
             _hpc_wrap(run, mpi(run, "microbenchmarks/nvshmem_device_tests.sh",
                                ["--op", "alltoall", "--test-params", "-s 1024 -e 16777216"],
                                run.total_gpus), run.total_gpus),
-            nvshmem, 1800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True)
+            nvshmem, 1800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True, check_stderr=True)
     loom_failures = 0
     suites_seen = 0
     for suite in ("gpu-to-rack", "pairwise", "fabric-stress", "all-to-one", "multicast"):

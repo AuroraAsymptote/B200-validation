@@ -88,8 +88,10 @@ class Evidence(unittest.TestCase):
             msg = "".join(f"RACK_GPU {i*4+g} GPU-{h}-{g}\n" for g in range(4)) + f"RACK_BURN node={i} ranks=72 rounds=9 seconds=31.02 wrong=0"
             self.assertEqual(score(msg)[0],"PASS")
             for bad in ("",msg.replace("wrong=0","wrong=2"),msg.replace("31.02","0.3"),
+                        msg.replace("wrong=0","wrong=0.1"),msg+"\n"+msg.splitlines()[-1],
                         msg.replace("ranks=72","ranks=68")):
                 self.assertNotEqual(score(bad)[0],"PASS")
+            self.assertEqual(score(msg+"\n"+msg.splitlines()[-1].replace("wrong=0", "wrong=2"))[0], "FAIL")
         run.status.return_value = "ERROR"
         power.sustained_gpu(run,HOSTS[0])
         self.assertTrue(run.cancel.is_set())
@@ -189,7 +191,8 @@ class Evidence(unittest.TestCase):
         ranks = "".join(f"# Rank {i} on t{i//4} device {i%4}\n" for i in range(72))
         raw = rank_lines(HOSTS) + ranks + "# Collective test starting: all_reduce_perf\n" + \
               "MNNVL busId 0x1 fabric UUID 1.2\nnRanks 72 nNodes 18 MNNVL 1\n16 nvls channels\n" + nccl_log().replace("770 0","860 0")
-        for log, expected in ((raw,"PASS"), (raw.replace("MNNVL",""),"INCOMPLETE"),
+        for log, expected in ((raw,"PASS"), (raw.replace("all_reduce_perf","all_reduce_perf_mpi"),"PASS"),
+                              (raw.replace("MNNVL",""),"INCOMPLETE"),
                               (raw.replace("16 nvls","0 nvls"),"INCOMPLETE"),
                               (raw.replace("MNNVL 1","MNNVL 0"),"FAIL"),
                               (raw.replace("GPU-192.0.2.1-0","GPU-wrong"),"INCOMPLETE"),
@@ -203,6 +206,8 @@ class Evidence(unittest.TestCase):
         rdma = raw.replace("MNNVL 1", "MNNVL 0") + "Using network IB\nNET/IB : Using " + \
             " ".join(f"[{i}]mlx5_{i}:1" for i in range(4)) + "\n"
         for log, expected in ((rdma, "PASS"), (rdma.replace("mlx5_3", "mlx5_7"), "INCOMPLETE"),
+                              (rdma.replace("mlx5_3", "mlx5_7") + "unrelated [3]mlx5_3:1", "INCOMPLETE"),
+                              (rdma + "Using network Socket\n", "FAIL"),
                               (rdma.replace("MNNVL 0", "MNNVL 1"), "FAIL")):
             self.assertEqual(modules.score_collective(log, 72, "allreduce", 2**31, run, scaleout=True)[0], expected)
 
@@ -337,11 +342,12 @@ class Evidence(unittest.TestCase):
 
     def test_fp4_must_verify_and_time_same_kernel(self):
         info = "Operation: sm103\nStatus: Success\n"
-        raw = info + "Disposition: Passed\n" + (
-            "===== ROUND 1 =====\n" + info + "Disposition: Not verified\nMath: 7100000 GFLOP/s\n") * 3
+        raw = info + "Disposition: Passed\n" + "".join(
+            f"===== ROUND {i} =====\n" + info + "Disposition: Not verified\nMath: 7100000 GFLOP/s\n"
+            for i in (1, 2, 3))
         self.assertEqual(checks.cutlass(raw, "sm103", 3), [7100]*3)
         for bad in (raw.replace("Passed", "Failed"), raw.replace("sm103", "other", 1),
-                    raw.replace("Math:", "Missing:", 1), raw + "===== ROUND 4 ====="):
+                    raw.replace("ROUND 3", "ROUND 2"), raw.replace("Math:", "Missing:", 1), raw + "===== ROUND 4 ====="):
             with self.assertRaises(ValueError):
                 checks.cutlass(bad, "sm103", 3)
 

@@ -148,6 +148,10 @@ class Checks(unittest.TestCase):
         doc = json.dumps({"jobs":results})
         self.assertEqual(extras.fio_result(doc,{})[0],"PASS")
         self.assertEqual(extras.fio_result(doc,{"randread":160000})[0],"FAIL")
+        for error, state in [(0, "INCOMPLETE"), (5, "FAIL")]:
+            dup = json.dumps({"jobs": [dict(results[0], error=error), *results]})
+            self.assertEqual(extras.fio_result(dup, {})[0], state)
+        self.assertEqual(extras.fio_result(doc, {}, allow_write=False)[0], "INCOMPLETE")
 
     def test_hosts(self):
         self.assertEqual(runner.hosts_from("# tray\n\n" + "\r\n".join(HOSTS)), HOSTS)
@@ -184,6 +188,9 @@ class Checks(unittest.TestCase):
              "results": [{"entity_group": "GPU", "entity_group_id": 1, "entity_id": i, "status": "Pass"}
                          for i in range(4)]}]}]}}
         self.assertEqual(ck.dcgm(json.dumps(wrapped), "1")[0], "PASS")
+        rows = wrapped["DCGM Diagnostic"]["test_categories"][0]["tests"][0]["results"]
+        rows.append(rows[0])
+        self.assertEqual(ck.dcgm(json.dumps(wrapped), "1")[0], "INCOMPLETE")
 
     def test_blackwell_xml_aer_ras_and_metrics(self):
         card = (
@@ -203,9 +210,16 @@ class Checks(unittest.TestCase):
             "<remapped_row_pending>No</remapped_row_pending>"
             "<remapped_row_failure>No</remapped_row_failure></remapped_rows></gpu>"
         )
-        xml = "<nvidia_smi_log>" + card * 4 + "</nvidia_smi_log>"
+        cards = [card.replace("GPU-1111", f"GPU-{i}").replace("0000:01:", f"0000:0{i}:")
+                 .replace(">2</dram_uncorrectable>", f">{i+2}</dram_uncorrectable>") for i in range(4)]
+        xml = "<nvidia_smi_log>" + "".join(cards) + "</nvidia_smi_log>"
         self.assertEqual(ck.gpu_xml(xml, fabric=True)[0], "PASS")
         self.assertEqual(ck.gpu_xml(xml, fabric=False, prev_text=xml)[0], "PASS")
+        reordered = "<nvidia_smi_log>" + "".join(reversed(cards)) + "</nvidia_smi_log>"
+        self.assertEqual(ck.gpu_xml(reordered, prev_text=xml)[0], "PASS")
+        self.assertEqual(ck.gpu_xml(reordered.replace("GPU-1", "GPU-0"), prev_text=xml)[0], "INCOMPLETE")
+        self.assertEqual(ck.gpu_xml(reordered.replace(">2</dram_uncorrectable>", ">1</dram_uncorrectable>"),
+                                    prev_text=xml)[0], "INCOMPLETE")
         # Aggregate UE growth post-test must fail
         xml_post = xml.replace("<dram_uncorrectable>2</dram_uncorrectable>",
                                "<dram_uncorrectable>3</dram_uncorrectable>", 1)
@@ -285,6 +299,90 @@ class Checks(unittest.TestCase):
         self.assertEqual(ck.nccl(s.replace("770 0", "770 1",1),72)[0], "FAIL")
         self.assertEqual(ck.nccl(s.replace("780 0", "780 1",1),72)[0], "FAIL")
         self.assertEqual(ck.nccl(s.replace("17179869184", "8"),72)[0], "INCOMPLETE")
+
+    def test_hpc_nccl_program_names_and_checks(self):
+        for op, program in (("allreduce", "all_reduce"), ("allgather", "all_gather"),
+                            ("reduce_scatter", "reduce_scatter"), ("alltoall", "alltoall"),
+                            ("broadcast", "broadcast"), ("reduce", "reduce")):
+            for suffix in ("_perf", "_perf_mpi"):
+                name = program + suffix
+                raw = (f"# Collective test starting: /workspace/{name}\n# validation: 1\n"
+                       + nccl_log() + f"# Collective test concluded: {name}\n")
+                if op == "alltoall":
+                    raw = raw.replace("780 0", "780 N/A")
+                with self.subTest(name=name):
+                    self.assertEqual(ck.nccl(raw, 72, op=op)[0], "PASS")
+                    for bad in (raw.replace(name, name+"_other", 1), raw.replace("validation: 1", "validation: 0"),
+                                raw.replace("770 0", "770 N/A", 1), raw.replace("770 0", "nan 0", 1),
+                                raw.replace("17179869184", "17179869183"), raw + raw):
+                        self.assertEqual(ck.nccl(bad, 72, op=op)[0], "INCOMPLETE")
+                    for bad in (raw.replace("770 0", "770 1", 1), raw.replace("0 OK", "1 FAILED"),
+                                raw + "NCCL WARN transport error\n"):
+                        self.assertEqual(ck.nccl(bad, 72, op=op)[0], "FAIL")
+
+    def test_nccl_alignment_and_post_burn_range(self):
+        sizes = [(2**i // 1152) * 1152 for i in range(3, 31)]
+        raw = ("# Collective test starting: alltoall_perf_mpi\n# size #wrong #wrong\n"
+               + "".join(f"{size} 1 float none -1 1 11 12 0 1 12 13 N/A\n" for size in sizes)
+               + "# Out of bounds values : 0 OK\n")
+        self.assertEqual(ck.nccl(raw, 72, 2**30, "alltoall")[0], "PASS")
+        self.assertEqual(ck.nccl(raw, 72, 2**34, "alltoall")[0], "INCOMPLETE")
+        self.assertEqual(ck.nccl(raw.replace(str(sizes[-1]), "0"), 72, 2**30, "alltoall")[0], "INCOMPLETE")
+        self.assertEqual(ck.nccl(raw.replace("alltoall", "all_reduce"), 72, 2**30, "allreduce")[0], "INCOMPLETE")
+
+    def test_nvbandwidth_stacked_directions_and_total(self):
+        for name in [*modules.SUT_BIDIR, *modules.SUT_SM[-2:]]:
+            case = json.loads(matrix([name], 4, 800))["nvbandwidth"]["testcases"][0]
+            def raw(rows):
+                return json.dumps({"nvbandwidth": {"testcases": [dict(case, bandwidth_matrix=rows)]}})
+            rows = case["bandwidth_matrix"] * 2 + [
+                ["N/A" if i == j else 1600 for j in range(4)] for i in range(4)]
+            self.assertEqual(ck.bandwidth(raw(rows), [name], 4)[0], "PASS")
+            self.assertEqual(ck.bandwidth_per_gpu(raw(rows), name, 4)[0]["mean"], 1600)
+            self.assertEqual(ck.bandwidth_matrix_summary(raw(rows), name, 4)["valid_pairs"], 12)
+            for bad in (rows[:-1], rows[4:], [*rows[:4], ["N/A"] * 4, *rows[5:]],
+                        rows[:8] + rows[:4]):
+                self.assertEqual(ck.bandwidth(raw(bad), [name], 4)[0], "INCOMPLETE")
+
+    def test_nvbandwidth_test_identity(self):
+        name = modules.SUT[0]
+        report = json.loads(matrix([name], 4, 810))
+        cases = report["nvbandwidth"]["testcases"]
+        for status, want in (("Waived", "SKIP"), ("Running", "INCOMPLETE"), ("Error", "FAIL")):
+            cases[0]["status"] = status
+            self.assertEqual(ck.bandwidth(json.dumps(report), [name], 4)[0], want)
+        cases.append(dict(cases[0], status="Passed"))
+        self.assertEqual(ck.bandwidth(json.dumps(report), [name], 4)[0], "FAIL")
+        table = "0 N/A 810\n1 810 N/A\n"
+        raw = f"Running {name}.\n{table}SUM {name} 1620\n"
+        self.assertEqual(ck.bandwidth(raw, [name], 2)[0], "PASS")
+        for bad in (raw.replace(table, "Running another_test.\n"+table), raw.replace(table, table*2)):
+            self.assertEqual(ck.bandwidth(bad, [name], 2)[0], "INCOMPLETE")
+
+    def test_hpl_residual_must_have_its_own_verdict(self):
+        raw = ("||Ax-b||_oo / (EPS * N) = 1.15E-04 ...... PASSED\n"
+               "\x1b[0;31m GFLOPS = 4.0654e+05, per GPU = 58076.50\x1b[0m\n"
+               "LU GFLOPS = 5.15e+06, per GPU = 735750.86\n"
+               "UCX  ERROR cuDevicePrimaryCtxGetState(...) failed: unrecognized error code 4\n")
+        self.assertEqual(ck.hpl_summary(raw), (None, (406540, 58076.5), (5150000, 735750.86)))
+        for bad in (raw.replace("PASSED", "\nOther test PASSED"), raw.replace("1.15E-04", "NaN"),
+                    raw + raw, raw.replace(" GFLOPS", " missing")):
+            self.assertEqual(ck.hpl_summary(bad)[0][0], "INCOMPLETE")
+        for bad in (raw.replace("PASSED", "FAILED"), raw.replace("code 4", "code 400")):
+            self.assertEqual(ck.hpl_summary(bad)[0][0], "FAIL")
+
+    def test_perftest_units_and_iperf_errors(self):
+        raw = "BW peak[Gb/sec] BW average[Gb/sec]\n1048576 5000 0.00 755.45 2.5\n"
+        rdma = dict(kind="rdma")
+        self.assertEqual(ck.network_gbps(raw, rdma, 1048576), 755.45)
+        for bad in (raw.replace("Gb/sec", "MB/sec"), raw * 2, raw.replace("5000", "0")):
+            with self.assertRaises(ValueError):
+                ck.network_gbps(bad, rdma, 1048576)
+        with self.assertRaises(ValueError):
+            ck.parse_ib_lat("8 2 1.2 2.3 2.0 2.1 0.2 2.3 2.3")
+        with self.assertRaises(ValueError):
+            ck.network_gbps('{"error":"aborted","end":{"sum_received":{"bits_per_second":2e11}}}',
+                            dict(kind="tcp"), 0)
 
     def test_all_directed_pairs(self):
         names = ["multinode_"+n for n in modules.SUT]
@@ -373,7 +471,7 @@ class Rack(unittest.TestCase):
                 return 0, proof
             op = args[args.index("--op")+1]
             ranks = "".join(f"# Rank {i} on t{i//4} device {i%4}\n" for i in range(n))
-            return 0, proof + ranks + f"# Collective test starting: {op}_perf\nMNNVL enabled\n16 nvls channels\n" + nccl_log().replace("770 0", "850 0")
+            return 0, proof + ranks + f"# Collective test starting: {op}_perf_mpi\nMNNVL enabled\n16 nvls channels\n" + nccl_log().replace("770 0", "850 0")
         raise AssertionError(f"unexpected {args}")
 
     def fake_process(self, args, **opts):
@@ -533,8 +631,8 @@ class Rack(unittest.TestCase):
                     uid, _, kernel, _, _, label, _, _ = args[-8:]
                     if label == "fp4":
                         kernel_run = f"Operation: {kernel}\nStatus: Success\n"
-                        return 0, kernel_run + "Disposition: Passed\n" + (
-                            "===== ROUND 1 =====\n" + kernel_run + "Math: 7000000 GFLOP/s\n")*3
+                        return 0, kernel_run + "Disposition: Passed\n" + "".join(
+                            f"===== ROUND {r} =====\n" + kernel_run + "Math: 7000000 GFLOP/s\n" for r in (1, 2, 3))
                     return 0, json.dumps(dict(uuid=uid, dtype=label, verified=True, sample_max_abs_errors=[0]*4,
                                               round_tflops=[7000]*3, shape=[8192 if label == "fp64" else 16384]*3))
                 if "cpu_fma_fp64" in joined:
@@ -798,6 +896,16 @@ class Rack(unittest.TestCase):
         site.write_text('{"meters":[{"url":"https://u:p@server","fields":{"rack_w":"a"}}]}')
         with self.assertRaises(ValueError):
             runner.load_site(site)
+
+    def test_hpc_stderr_cannot_hide_a_warning(self):
+        run = self.make()
+        raw = "# Collective test starting: all_reduce_perf_mpi\n" + nccl_log()
+        run.cmd(runner.HEAD, "collective.log", [sys.executable, "-c",
+                f"import sys;print({raw!r});print('NCCL WARN transport error',file=sys.stderr)"],
+                lambda t: ck.nccl(t, 72, op="allreduce"), check_stderr=True)
+        self.assertEqual(run.records[-1]["status"], "FAIL")
+        self.assertNotIn("NCCL WARN", (run.head/"collective.log").read_text())
+        self.assertIn("NCCL WARN", (run.head/"collective.log.stderr").read_text())
 
     def test_nonzero_exit_and_cancel(self):
         run = self.make()

@@ -124,23 +124,44 @@ def strip_ansi(text):
     return re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text)
 
 
+def hpc_output(text):
+    """Keep real errors, excluding the known CUDA context teardown message."""
+    return "\n".join(line for line in strip_ansi(text).splitlines()
+                     if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState\b.*"
+                                      r"failed: unrecognized error code 4\b", line))
+
+
 def parse_ib_lat(text):
     """Parse perftest ib_read_lat 8-byte latency row (t_avg and 99% percentile in usec)."""
-    m = re.search(
-        r"(?m)^\s*8\s+\d+\s+(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM
-        + r")\s+(" + NUM + r")\s+(" + NUM + r")",
-        text,
-    )
-    if not m:
-        raise ValueError("未识别 ib_read_lat 8B 延迟结果")
+    rows = [s.split() for s in text.splitlines() if re.match(r"^\s*8\s+\d+\s+", s)]
+    if len(rows) != 1 or len(rows[0]) not in (8, 9) or rows[0][1] != "2000":
+        raise ValueError("未取得唯一的 ib_read_lat 8B × 2000 延迟结果")
+    if "t_avg[" in text and "t_avg[usec]" not in text:
+        raise ValueError("ib_read_lat 延迟单位不是微秒")
+    _, _, minimum, maximum, typical, avg, stdev, p99, *_ = rows[0]
     return {
-        "min_us": number(m[1], True),
-        "max_us": number(m[2], True),
-        "typical_us": number(m[3], True),
-        "avg_us": number(m[4], True),
-        "stdev_us": number(m[5]),
-        "p99_us": number(m[6], True),
+        "min_us": number(minimum, True),
+        "max_us": number(maximum, True),
+        "typical_us": number(typical, True),
+        "avg_us": number(avg, True),
+        "stdev_us": number(stdev),
+        "p99_us": number(p99, True),
     }
+
+
+def network_gbps(text, rail, default_size):
+    if rail["kind"] == "tcp":
+        doc = json.loads(text)
+        if doc.get("error"):
+            raise ValueError(f"iperf3 {doc['error']}")
+        return number(doc["end"]["sum_received"]["bits_per_second"], True) / 1e9
+    size = str(rail.get("msg_size", default_size))
+    if "BW average[" in text and "BW average[Gb/sec]" not in text:
+        raise ValueError("ib_write_bw 带宽单位不是 Gb/s")
+    rows = [row for row in map(str.split, text.splitlines()) if row and row[0] == size]
+    if len(rows) != 1 or len(rows[0]) < 5 or int(rows[0][1]) <= 0:
+        raise ValueError(f"未取得唯一的 {size} 字节 RDMA 带宽结果")
+    return number(rows[0][3], True)
 
 
 def number(value, positive=False):
@@ -212,6 +233,14 @@ def idle(text):
     return verdict(not text.strip(), "计算进程占用或无法确认空闲" if text.strip() else "无计算进程")
 
 
+def diag_status(row):
+    state = str(row.get("status", "")).strip().lower()
+    if state in ("pass", "passed") and not row.get("warnings"):
+        return "PASS"
+    return {"fail": "FAIL", "failed": "FAIL", "error": "ERROR",
+            "skip": "SKIP", "skipped": "SKIP", "not run": "SKIP"}.get(state, "INCOMPLETE")
+
+
 def dcgm(text, test, hosts=None, gpus_per_tray=4):
     expected_gpus = set(range(gpus_per_tray))
     doc = json.loads(text)
@@ -225,21 +254,16 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
         return "INCOMPLETE", "缺少诊断结果"
     issues = []
     names = set()
-    fail_skip_counts = Counter()
     for t in tests:
         name = str(t["name"]).lower().replace(" ", "_")
         names.add(name)
-        for row in [t.get("test_summary", t), *t.get("results", []), *([t] if "status" in t else [])]:
-            state = str(row.get("status", "")).strip().lower()
-            if state in ("pass", "passed") and not row.get("warnings"):
+        for row in [t.get("test_summary", t), *t.get("results", []),
+                    *([t] if "test_summary" in t and "status" in t else [])]:
+            code = diag_status(row)
+            if code == "PASS":
                 continue
-            code = {"fail": "FAIL", "failed": "FAIL", "error": "ERROR",
-                    "skip": "SKIP", "skipped": "SKIP", "not run": "SKIP",
-                    "warn": "INCOMPLETE"}.get(state, "INCOMPLETE")
-            if row.get("entity_id") is not None and code in ("FAIL", "SKIP", "ERROR"):
-                fail_skip_counts[row.get("entity_id")] += 1
             issues.append((code, f"{name} host={row.get('host_id','-')} "
-                           f"gpu={row.get('entity_id','-')} {state} {row.get('warnings','')}"))
+                           f"gpu={row.get('entity_id','-')} {row.get('status','')} {row.get('warnings','')}"))
     if issues:
         return worst(i[0] for i in issues), " | ".join(i[1] for i in issues)[:750]
 
@@ -253,7 +277,7 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
         if (meta["num_hosts"] != len(hosts) or len(ids) != len(hosts)
                 or len(nodes) != len(hosts) or {n["hostname"] for n in nodes} != set(hosts)):
             return "INCOMPLETE", "mndiag 主机列表与本次清单不一致"
-        if any({int(e["entity_id"]) for e in n["entities"] if gpu(e)} != expected_gpus for n in nodes):
+        if any(sorted(int(e["entity_id"]) for e in n["entities"] if gpu(e)) != sorted(expected_gpus) for n in nodes):
             return "INCOMPLETE", "mndiag 每托盘 GPU 清单不完整"
         if names != {test}:
             return "INCOMPLETE", f"非预期插件 {names}"
@@ -265,7 +289,7 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
                                       f"唯一项 {len(set(actual))}/{len(ids)*gpus_per_tray}")
         return "PASS", f"{test} 已核对 {len(ids)} 托盘 {len(ids)*gpus_per_tray} 卡"
     required = {"1": {"software"},
-                "4": {"memory", "pcie", "diagnostic", "memory_bandwidth", "targeted_stress",
+                "4": {"software", "memory", "pcie", "diagnostic", "memory_bandwidth", "targeted_stress",
                       "targeted_power", "memtest", "pulse_test", "nvbandwidth"}}.get(test, {test})
     if required - names:
         return "INCOMPLETE", f"缺少插件 {sorted(required - names)}"
@@ -273,11 +297,11 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
                 for group in (root.get("entity_groups") or doc.get("entity_groups", []))
                 if gpu(group) for e in group["entities"]}
     for t in tests:
-        results = {int(r["entity_id"]) for r in t.get("results", []) if gpu(r)}
-        if t["name"].lower() == "software":
-            results = results or entities
-        if results != expected_gpus:
-            return "INCOMPLETE", f"{t['name']} 逐卡覆盖不全 {sorted(results)}"
+        results = sorted(int(r["entity_id"]) for r in t.get("results", []) if gpu(r))
+        if t["name"].lower() == "software" and not results:
+            results = sorted(entities)
+        if results != sorted(expected_gpus):
+            return "INCOMPLETE", f"{t['name']} 逐卡结果缺失或重复 {results}"
     return "PASS", f"{gpus_per_tray} 卡 {', '.join(sorted(names))}"
 
 
@@ -347,9 +371,14 @@ def gpu_xml(text, fabric=False, gpus_per_tray=4, prev_text=None):
     rows = gpu_xml_metrics(text)
     if len(rows) != gpus_per_tray:
         return "INCOMPLETE", f"XML 只有 {len(rows)}/{gpus_per_tray} 卡"
-    prev_rows = gpu_xml_metrics(prev_text) if prev_text else None
-    if prev_rows and len(prev_rows) != gpus_per_tray:
-        prev_rows = None
+    prev_rows = gpu_xml_metrics(prev_text) if prev_text is not None else None
+    if prev_rows is not None:
+        # nvidia-smi may enumerate the same physical GPUs in a different order.
+        before = {r["uuid"]: r for r in prev_rows}
+        if (len(prev_rows) != gpus_per_tray or len(before) != gpus_per_tray
+                or "" in before or set(before) != {r["uuid"] for r in rows}):
+            return "INCOMPLETE", "前后 XML 的 GPU UUID 缺失、重复或不匹配"
+        prev_rows = [before[r["uuid"]] for r in rows]
     bad = []
     agg_ue_max = 0
     for idx, row in enumerate(rows):
@@ -370,11 +399,14 @@ def gpu_xml(text, fabric=False, gpus_per_tray=4, prev_text=None):
                   and row["tpc_repair_pending"] in (None, "No", "N/A"))
             if row["agg_ue"] is not None:
                 agg_ue_max = max(agg_ue_max, row["agg_ue"])
-                if prev_rows and prev_rows[idx]["agg_ue"] is not None and row["agg_ue"] > prev_rows[idx]["agg_ue"]:
-                    ok = False
-            if (prev_rows and row["remap_unc"] is not None and prev_rows[idx]["remap_unc"] is not None
-                    and row["remap_unc"] > prev_rows[idx]["remap_unc"]):
-                ok = False
+            if prev_rows:
+                for field in ("agg_ue", "remap_unc"):
+                    old, new = prev_rows[idx][field], row[field]
+                    if old is not None:
+                        if new is None or new < old:
+                            return "INCOMPLETE", f"{row['uuid']} {field} 缺失或回退"
+                        if new > old:
+                            ok = False
         if not ok:
             bad.append(row["id"])
     if bad:
@@ -497,65 +529,94 @@ def counters(before, after, gpus_per_tray=4, links_per_gpu=18):
 def nccl_table(text):
     """Extract standard nccl-tests rows: size, oop_time_us, oop_busbw, ip_time_us, ip_busbw, wrong."""
     rows = []
-    for line in text.splitlines():
+    for line in strip_ansi(text).splitlines():
         if re.match(r"^\s*\d+\s+\d+\s+\w+", line):
             parts = line.split()
-            if len(parts) == 13:
-                rows.append({
-                    "size_bytes": int(parts[0]),
-                    "oop_time_us": number(parts[5]),
-                    "oop_algbw": number(parts[6]),
-                    "oop_busbw": number(parts[7]),
-                    "oop_wrong": None if parts[8] == "N/A" else int(parts[8]),
-                    "ip_time_us": number(parts[9]),
-                    "ip_algbw": number(parts[10]),
-                    "ip_busbw": number(parts[11]),
-                    "ip_wrong": None if parts[12] == "N/A" else int(parts[12]),
-                })
+            if len(parts) != 13:
+                raise ValueError("NCCL 双组结果列数异常")
+            rows.append({
+                "size_bytes": int(parts[0]),
+                "oop_time_us": number(parts[5]),
+                "oop_algbw": number(parts[6]),
+                "oop_busbw": number(parts[7]),
+                "oop_wrong": None if parts[8] == "N/A" else int(parts[8]),
+                "ip_time_us": number(parts[9]),
+                "ip_algbw": number(parts[10]),
+                "ip_busbw": number(parts[11]),
+                "ip_wrong": None if parts[12] == "N/A" else int(parts[12]),
+            })
     return rows
 
 
 def nccl(text, ranks, max_bytes=16 * 2**30, op=None, min_bytes=8):
+    cleaned = hpc_output(text)
     if op:
-        programs = re.findall(r"(?im)^#\s*Collective test (?:starting|concluded):\s*(\S+)", text)
-        normalized = {name.split("/")[-1].replace("_", "").lower().removesuffix("perf") for name in programs}
-        if normalized != {op.replace("_", "")}:
+        programs = re.findall(r"(?im)^[ \t]*#\s*Collective test (?:starting|concluded):\s*(\S+)", cleaned)
+        # HPC-Benchmarks uses e.g. all_reduce_perf_mpi, standalone uses all_reduce_perf.
+        normalized = {re.sub(r"_perf(?:_mpi)?$", "", name.rsplit("/", 1)[-1].lower()).replace("_", "")
+                      for name in programs}
+        op = op.lower().replace("_", "")
+        if normalized != {op}:
             return "INCOMPLETE", f"NCCL 操作不符 {programs}，预期 {op}"
-    cleaned = "\n".join(s for s in text.splitlines()
-                        if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
-    rows = [s.split() for s in cleaned.splitlines() if re.match(r"^\s*\d+\s+\d+\s+\w+", s)]
-    if re.search(r"#wrong\s*=\s*[1-9]|out of bounds values\s*:\s*[1-9]|NCCL WARN|FAILED", cleaned, re.I):
+    if re.search(r"#wrong\s*=\s*[1-9]|out of bounds values\s*:\s*[1-9]|"
+                 r"NCCL\s+(?:WARN|ERROR)\b|UCX\s+ERROR|\bFAILED\b", cleaned, re.I):
         return "FAIL", "出现校验错误或 NCCL 报错"
-    if not rows or "#wrong" not in cleaned or any(len(row) != 13 for row in rows):
+    if re.search(r"\bvalidation:\s*0\b", cleaned, re.I):
+        return "INCOMPLETE", "NCCL 未启用数值校验"
+    try:
+        rows = nccl_table(cleaned)
+    except ValueError as exc:
+        return "INCOMPLETE", f"NCCL 表格异常 {exc}"
+    if not rows or len(re.findall(r"#wrong.*#wrong", cleaned)) != 1:
         return "INCOMPLETE", "缺少标准 nccl-tests 双组结果"
-    align = max(ranks * 16, 256)
+    align = ranks * 16 if op in (None, "allgather", "reducescatter", "alltoall") else 1
     sizes, bw = set(), []
     key_bw = {}
     for row in rows:
         # alltoall prints N/A for in-place #wrong; out-of-place #wrong must always be 0.
-        if row[8] == "N/A" or int(row[8]) != 0:
-            return "FAIL", f"{row[0]} 字节 out-of-place #wrong 非零 ({row[8]})"
-        if row[12] == "N/A" and op not in (None, "alltoall"):
-            return "INCOMPLETE", f"{op} 缺少 in-place 校验"
-        if row[12] != "N/A" and int(row[12]) != 0:
-            return "FAIL", f"{row[0]} 字节 in-place #wrong 非零 ({row[12]})"
-        size = int(row[0])
+        size = row["size_bytes"]
+        if any(row[k] not in (0, None) for k in ("oop_wrong", "ip_wrong")):
+            return "FAIL", f"{size} 字节 #wrong 非零"
+        if row["oop_wrong"] is None or (row["ip_wrong"] is None and op not in (None, "alltoall")):
+            return "INCOMPLETE", f"{size} 字节缺少校验"
         sizes.add(size)
+        oop, ip = row["oop_busbw"], row["ip_busbw"]
         if size >= 511 * 2**20:
-            bw.extend(number(row[i], positive=True) for i in (7, 11))
+            if min(oop, ip) <= 0:
+                return "INCOMPLETE", f"{size} 字节带宽无效"
+            bw.extend((oop, ip))
         for label, target in (("1G", 2**30), ("2G", 2**31), ("4G", 2**32),
                               ("8G", 2**33), ("16G", 2**34)):
             if 0 <= target - size < align:
-                key_bw[label] = f"oop={float(row[7]):.1f}/ip={float(row[11]):.1f}"
+                key_bw[label] = f"oop={oop:.1f}/ip={ip:.1f}"
     # Gather / scatter / alltoall round down to a multiple of nranks * 16 bytes.
     max_exp = int(round(math.log2(max_bytes)))
     expected = [2**n for n in range(3, max_exp + 1)]
-    if not all(any(0 <= n - s < align for s in sizes) for n in expected if n >= max(align, min_bytes)):
+    if not all(n in sizes or n - n % align in sizes for n in expected if n >= max(align, min_bytes)):
         return "INCOMPLETE", f"消息长度未覆盖至 {max_bytes // 2**30} GiB"
-    if not re.search(r"out of bounds values\s*:\s*0\b", cleaned, re.I):
-        return "INCOMPLETE", "缺少校验结尾"
+    summaries = re.findall(r"(?im)^[ \t]*#?[ \t]*out of bounds values\s*:\s*(\S+)", cleaned)
+    if summaries != ["0"]:
+        return "INCOMPLETE", "校验结尾缺失或重复"
     extra = " ".join(f"{k}:{key_bw[k]}" for k in ("1G", "2G", "4G", "8G", "16G") if k in key_bw)
-    return "PASS", f"#wrong=0，≥512 MiB busbw {min(bw):.1f}–{max(bw):.1f} GB/s" + (f" ({extra})" if extra else "")
+    stats = f"，≥512 MiB busbw {min(bw):.1f}–{max(bw):.1f} GB/s" if bw else ""
+    return "PASS", "#wrong=0" + stats + (f" ({extra})" if extra else "")
+
+
+def hpl_summary(text):
+    """Read the residual verdict and performance from the same HPL-MxP run."""
+    text = hpc_output(text)
+    if re.search(r"\bFAILED\b|residual.*fail|UCX\s+ERROR|NCCL\s+(?:WARN|ERROR)\b", text, re.I):
+        return ("FAIL", "HPL-MxP 残差校验失败或通信报错"), None, None
+    residual = re.search(r"(?:residual|Ax\s*-\s*b).*?[:=]\s*(" + NUM + r")[. \t]+PASSED\b", text, re.I)
+    if not residual or number(residual[1]) < 0:
+        return ("INCOMPLETE", "缺少 HPL-MxP 残差通过记录"), None, None
+    pattern = r"GFLOPS\s*=\s*(" + NUM + r"),\s*per GPU\s*=\s*(" + NUM + r")(?=\s|$)"
+    mxp = re.findall(r"(?m)^\s*" + pattern, text)
+    if len(mxp) != 1:
+        return ("INCOMPLETE", "HPL-MxP 性能摘要缺失或重复"), None, None
+    lu = re.search(r"(?m)^\s*LU " + pattern, text)
+    return None, tuple(number(v, True) for v in mxp[0]), (
+        tuple(number(v, True) for v in lu.groups()) if lu else None)
 
 
 def cutlass(text, kernel, rounds):
@@ -565,7 +626,8 @@ def cutlass(text, kernel, rounds):
                 re.findall(r"Status:\s*(\S+)", part) != ["Success"] or
                 re.search(r"Disposition:\s*(Failed|Incorrect)", part)):
             raise ValueError("CUTLASS 内核或状态不匹配")
-    if not re.search(r"Disposition:\s*Passed\b", verify) or len(timed) != rounds:
+    if (not re.search(r"Disposition:\s*Passed\b", verify) or
+            [part.split()[0] for part in timed] != [str(i) for i in range(1, rounds + 1)]):
         raise ValueError("FP4 未通过正确性校验或未完成全部计时轮次")
     rates = []
     for part in timed:
@@ -576,24 +638,50 @@ def cutlass(text, kernel, rounds):
 
 def _parse_bandwidth_matrices(text, names, size):
     try:
-        doc = json.loads(text)["nvbandwidth"]
-        if doc.get("error"):
-            return None, ("FAIL", str(doc["error"]))
-        cases = doc["testcases"]
-        by_name = {c["name"]: c for c in cases}
-        for name in names:
-            if name not in by_name or by_name[name].get("status") != "Passed":
-                return None, ("FAIL", f"NVBandwidth {name} 未通过")
-        matrices = {name: by_name[name]["bandwidth_matrix"] for name in names}
-        return matrices, None
-    except json.JSONDecodeError:
         matrices = {}
-        for name in names:
-            section = re.split(r"Running\s+" + re.escape(name) + r"\b", text)[1].split("SUM ")[0]
-            rows = [s.split() for s in section.splitlines()]
-            by_id = {int(row[0]): row[1:] for row in rows if len(row) == size+1 and row[0].isdigit()}
-            matrices[name] = [by_id[i] for i in range(size)]
+        if text.lstrip().startswith("{"):
+            doc = json.loads(text)["nvbandwidth"]
+            if doc.get("error"):
+                return None, ("FAIL", str(doc["error"]))
+            cases = [c for c in doc["testcases"] if c["name"] in names]
+            for c in cases:
+                if c.get("error") or str(c.get("status")).lower() in ("fail", "failed", "error"):
+                    return None, ("FAIL", f"NVBandwidth {c['name']} {c.get('error') or c.get('status')}")
+            if Counter(c["name"] for c in cases) != Counter(names):
+                return None, ("INCOMPLETE", "NVBandwidth 测项缺失或重复")
+            for c in cases:
+                if c["status"] != "Passed":
+                    state = "SKIP" if c["status"] == "Waived" else "INCOMPLETE"
+                    return None, (state, f"NVBandwidth {c['name']} {c['status']}")
+                matrices[c["name"]] = c["bandwidth_matrix"]
+        else:
+            # DCGM can save the plain-text output. Never borrow rows from the next test.
+            for name in names:
+                sections = re.split(r"\bRunning\s+" + re.escape(name) + r"\b", strip_ansi(text))
+                if len(sections) != 2:
+                    return None, ("INCOMPLETE", f"{name} 文本段缺失或重复")
+                section = re.split(r"\bRunning\s+|\bSUM\s+", sections[1], maxsplit=1)[0]
+                rows = [s.split() for s in section.splitlines()]
+                rows = [r for r in rows if len(r) == size + 1 and r[0].isdigit()]
+                if sorted(int(r[0]) for r in rows) != list(range(size)):
+                    return None, ("INCOMPLETE", f"{name} 矩阵行缺失或重复")
+                matrices[name] = [r[1:] for r in sorted(rows, key=lambda r: int(r[0]))]
+        for name, matrix in matrices.items():
+            # nvbandwidth appends forward, reverse and total to the same JSON array.
+            if "device_to_device_bidirectional" in name and len(matrix) == 3 * size:
+                if any(len(row) != size for row in matrix):
+                    return None, ("INCOMPLETE", f"{name} 双向矩阵列数错误")
+                for i in range(size):
+                    for j in range(size):
+                        if i == j:
+                            continue
+                        a, b, total = (number(matrix[i+k*size][j], True) for k in range(3))
+                        if not math.isclose(a + b, total, rel_tol=1e-4, abs_tol=0.02):
+                            return None, ("INCOMPLETE", f"{name} 双向合计不符 [{i},{j}]")
+                matrices[name] = matrix[2*size:]
         return matrices, None
+    except (KeyError, ValueError, TypeError) as exc:
+        return None, ("INCOMPLETE", f"NVBandwidth 矩阵缺失或无效 {exc}")
 
 
 def bandwidth_per_gpu(text, name, size):

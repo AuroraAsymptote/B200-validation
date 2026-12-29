@@ -370,6 +370,8 @@ def record_edac(run, host, before, after, burn=False):
 
 
 def core_results(run, h, nodes, text, fma_values):
+    if re.search(r"(?m)^core=\d+ verified=0\b", text):
+        return "FAIL", "CPU 核心计算验算失败"
     single, sep, full = text.partition("=== all ===")
     if not sep:
         return "INCOMPLETE", "缺少逐核并发结果"
@@ -461,9 +463,9 @@ exit "$rc"
         def parse_stream(t, key_name, record_main=False, entity="tray"):
             if re.search("validation failed|failed validation", t, re.I):
                 return "FAIL", "STREAM 校验失败"
-            speeds = {k: ck.number(v, True) for k, v in re.findall(
-                r"(?im)^\s*(Copy|Scale|Add|Triad):\s*([\d.]+)", t)}
-            if len(speeds) != 4 or not re.search("Solution Validates", t, re.I):
+            rows = re.findall(r"(?im)^\s*(Copy|Scale|Add|Triad):\s*(" + ck.NUM + r")(?=\s|$)", t)
+            speeds = {k.title(): ck.number(v, True) for k, v in rows}
+            if len(rows) != 4 or len(speeds) != 4 or not re.search("Solution Validates", t, re.I):
                 return "INCOMPLETE", "STREAM 带宽或校验不完整"
             triad_mbs = speeds["Triad"]
             triad_gbs = round(triad_mbs / 1000.0, 2)
@@ -513,7 +515,8 @@ OMP_NUM_THREADS="$2" OMP_PROC_BIND=spread numactl --cpunodebind="$1" --membind="
             return "FAIL", "stress-ng 报错或结果不可信"
         method = "cpu" if cpu else "vm"
         row = re.search(r"\]\s+" + method + r"\s+\d+\s+([\d.]+)\s+[\d.]+\s+[\d.]+\s+([\d.]+)", t)
-        if not row or "successful run completed" not in t or float(row[1]) < duration*0.98:
+        if (not row or "successful run completed" not in t or re.search(r"skipped:\s*[1-9]", t)
+                or float(row[1]) < duration*0.98):
             return "INCOMPLETE", "stress-ng 无完成标志、缺少指标或时长不足"
         if cpu:
             val = ck.number(row[2], True)
@@ -556,19 +559,23 @@ FIO = FIO_READWRITE
 
 
 def fio_result(t, minima, allow_write=True, run=None, host="", label="storage"):
-    jobs = {job["jobname"]: job for job in json.loads(t)["jobs"]}
+    rows = json.loads(t)["jobs"]
     expected = ("write", "read", "randread", "randwrite") if allow_write else ("read", "randread")
+    for job in rows:
+        if int(job["error"]):
+            return "FAIL", f"{job['jobname']} 错误 {job['error']}"
+    jobs = {job["jobname"]: job for job in rows}
+    if len(rows) != len(expected) or set(jobs) != set(expected):
+        return "INCOMPLETE", "fio 任务缺失、重复或与读写模式不符"
     results, states = [], []
     for name in expected:
         job = jobs[name]
-        if int(job["error"]):
-            return "FAIL", f"{name} 错误 {job['error']}"
         group = job["write" if "write" in name else "read"]
         stat = "iops" if "rand" in name else "bw_bytes"
         val = ck.number(group[stat], True)
         states.append(ck.threshold(val, minima.get(name), stat)[0])
-        mean_us = group['clat_ns']['mean'] / 1000.0
-        p99_us = group['clat_ns']['percentile']['99.000000'] / 1000.0
+        mean_us = ck.number(group['clat_ns']['mean'], True) / 1000.0
+        p99_us = ck.number(group['clat_ns']['percentile']['99.000000'], True) / 1000.0
         if run is not None:
             if stat == "bw_bytes":
                 run.metric("10_storage", host, label, f"fio_{name}_gbs", round(val / 1e9, 3), "GB/s",
@@ -792,17 +799,8 @@ def network(run):
                         args.append(ips[peer])
                 if not server:
                     time.sleep(3)
-                def score(t, msg_sz=int(rail.get("msg_size", run.site["rdma_msg_size"]))):
-                    if kind == "tcp":
-                        doc = json.loads(t)
-                        if "error" in doc:
-                            return "ERROR", doc["error"]
-                        value = doc["end"]["sum_received"]["bits_per_second"]/1e9
-                    else:
-                        row = re.search(rf"(?m)^\s*{msg_sz}\s+\d+\s+[\d.]+\s+([\d.]+)", t)
-                        if not row:
-                            return "INCOMPLETE", f"未取得 {msg_sz} 字节的 RDMA 结果"
-                        value = ck.number(row[1], True)
+                def score(t):
+                    value = ck.network_gbps(t, rail, run.site["rdma_msg_size"])
                     run.metric("08_external_network", h, f"{kind}_{i}_{'rx' if server else 'tx'}",
                                "throughput_gbps", round(value, 2), "Gb/s")
                     return ck.threshold(value, rail.get("min_gbps", 720 if kind == "rdma" else 180), "Gb/s")
@@ -874,12 +872,7 @@ def network(run):
                         return "INCOMPLETE", "并发轨数不足"
                     values, slow = [], []
                     for block, (i, rail) in zip(blocks, group):
-                        if kind == "rdma":
-                            size = rail.get("msg_size", run.site["rdma_msg_size"])
-                            match = re.search(rf"(?m)^\s*{size}\s+\d+\s+[\d.]+\s+([\d.]+)", block)
-                            value = ck.number(match[1], True)
-                        else:
-                            value = ck.number(json.loads(block)["end"]["sum_received"]["bits_per_second"], True) / 1e9
+                        value = ck.network_gbps(block, rail, run.site["rdma_msg_size"])
                         values.append(value)
                         if value < rail.get("min_gbps", 720 if kind == "rdma" else 180):
                             slow.append(i)
@@ -918,7 +911,7 @@ def network(run):
             return "PASS", f"跨机 CX-8 RDMA AllReduce #wrong=0，峰值 {peak:.1f} GB/s"
         run.cmd(HEAD, f"net_scaleout_nccl_{run.total_gpus}_allreduce.log", _hpc_wrap(run, so_args, run.total_gpus),
                 score_so, 1800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
-                allow_skip=True)
+                allow_skip=True, check_stderr=True)
 
     def check_ib_delta(h):
         from gb300.modules import stored

@@ -553,8 +553,13 @@ def sustained_gpu(run, h, probe=False):
                 or sorted(uid for _, uid in found) != run.snapshot[h]["uuids"]):
             return "INCOMPLETE", f"{h} 分布式 GPU UUID 或 rank 不匹配"
         if probe:
-            return ck.verdict("PROBE_OK" in text, "72 卡 AllReduce 启动验证")
-        match = re.search(r"RACK_BURN node=(\d+) ranks=72 rounds=(\d+) seconds=([\d.]+) wrong=0\b", text)
+            return ck.verdict(text.splitlines().count("PROBE_OK") == 1, "72 卡 AllReduce 启动验证")
+        summaries = [line for line in text.splitlines() if line.startswith("RACK_BURN ")]
+        if any(re.search(r"\bwrong=[1-9]", line) for line in summaries):
+            return "FAIL", "联合负载数值校验失败"
+        if len(summaries) != 1:
+            return "INCOMPLETE", "联合负载摘要缺失或重复"
+        match = re.fullmatch(r"RACK_BURN node=(\d+) ranks=72 rounds=(\d+) seconds=([\d.]+) wrong=0", summaries[0])
         if not match or int(match[1]) != node or not int(match[2]) or float(match[3]) < run.seconds:
             return "INCOMPLETE", "缺少完整的 72 卡带载校验"
         run.metric("05_power_burnin", h, "tray", "verified_collectives", int(match[2]))
