@@ -1,43 +1,54 @@
 # GB300 NVL72 整柜验收
 
-一柜 **18 台计算托盘、36 颗 Grace CPU、72 张 GPU**。第一台托盘 **T01** 兼任主控。每台安装一次，之后从 T01 启动整柜测试。完整配置、验收标准和排障见[测试详细手册](docs/测试详细手册.md)。
+**联网电脑下载一次 → 18 台计算托盘各装一次 → 从第一台托盘（T01）启动整柜测试 → 重启后复验 → 回传两个文件。**
 
-## 1. 提前下载与存放位置
+正常验收按第 1、2 节从上到下做。重启前跑 `--full`，重启后跑 `09`。第 4 节列出的测试会自动执行，无需逐项启动。配置和排障可查[测试详细手册](docs/测试详细手册.md)。
 
-| 类别 | 准备内容 | 存放位置 |
-|---|---|---|
-| 镜像，脚本下载 | ARM64 版 HPC-Benchmarks 26.11、PyTorch 26.12-py3、DCGM 4.8.0-ubuntu24.04 | `offline_bundle/images/` |
-| 软件，脚本下载 | DCGM 4.8.0-2、Ubuntu 工具及依赖、STREAM、nvbandwidth、perftest、CUTLASS 等源码 | `offline_bundle/` 下的 `debs/`、`apt_arm64/`、`sources/` |
-| 系统软件，提前预装 | Ubuntu 24.04 ARM64（64 KiB 页）、GPU 驱动及配套 IMEX、CUDA 13 开发工具、DOCA/OFED、Docker、NVIDIA Container Toolkit、SSH 和批准的固件 | 全部 18 台托盘 |
+## 1. 提前下载和打包
 
-在**联网的 Ubuntu 24.04 准备机**（x86_64 或 ARM64）执行。如 NGC 需要认证，安装 skopeo 后先用 `skopeo login nvcr.io` 登录，再运行下载脚本。完整版本和下载地址见[离线依赖清单](docs/测试详细手册.md#离线依赖清单)。
+### 在一台能上网的 Ubuntu 24.04 电脑上下载
+
+准备机可以是 x86_64 或 ARM64。第一次使用，打开 Bash 执行下面这段。如果已经在 `~/gb300_accept` 放好最新代码、装好下载工具，跳过这段。
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y git ca-certificates curl python3 apt-utils ubuntu-keyring openssh-client skopeo
-git clone https://github.com/AuroraAsymptote/B200-validation.git gb300_accept
-cd gb300_accept
+sudo apt-get update &&
+sudo apt-get install -y git ca-certificates curl python3 apt-utils ubuntu-keyring openssh-client skopeo &&
+git clone https://github.com/AuroraAsymptote/B200-validation.git ~/gb300_accept
+```
+
+**下载用下面这段，镜像和软件一起下。** 如果 NGC 要求登录，先执行 `skopeo login nvcr.io`。
+
+```bash
+cd ~/gb300_accept &&
 bash run_gb300.sh --download --all-with-images &&
-bash run_gb300.sh --check-bundle ./offline_bundle
+echo "下载完成，校验通过"
 ```
 
-校验通过后，在同一目录打包。将上级目录生成的 **`gb300_code.tar.gz`、`gb300_offline.tar`、`gb300_install.sha256`** 放到每台托盘的 `/srv/gb300-media/`。
+**看到最后一行“下载完成，校验通过”再打包。** 脚本会自动检查文件、镜像和依赖。没看到这句话，先看报错，按[下载失败或中断](docs/测试详细手册.md#下载失败或中断)处理。无需再克隆仓库。
+
+| 要准备什么 | 谁来准备 | 放在哪里 |
+|---|---|---|
+| 3 个 ARM64 镜像，HPC-Benchmarks 26.11、PyTorch 26.12-py3、DCGM 4.8.0-ubuntu24.04 | 脚本自动下载 | `~/gb300_accept/offline_bundle/images/` |
+| DCGM 4.8.0-2、Ubuntu 工具及依赖、测试程序源码 | 脚本自动下载 | 同一 `offline_bundle/` 下的 `debs/`、`apt_arm64/`、`sources/` |
+| Ubuntu 24.04 ARM64（64 KiB 页）、GPU 驱动、配套 IMEX、CUDA 13 开发工具、DOCA/OFED、Docker、NVIDIA Container Toolkit、SSH 和固件 | **现场提前装好**，下载脚本不含这些 | 18 台计算托盘，版本见[依赖清单](docs/测试详细手册.md#离线依赖清单) |
+
+### 在这台电脑上打包
 
 ```bash
-git archive --format=tar.gz --output=../gb300_code.tar.gz HEAD &&
-tar -cf ../gb300_offline.tar offline_bundle &&
-(cd .. && sha256sum gb300_code.tar.gz gb300_offline.tar > gb300_install.sha256)
+cd ~/gb300_accept &&
+mkdir -p ~/gb300-media &&
+git archive --format=tar.gz --output="$HOME/gb300-media/gb300_code.tar.gz" HEAD &&
+tar -cf ~/gb300-media/gb300_offline.tar offline_bundle &&
+(cd ~/gb300-media && sha256sum gb300_code.tar.gz gb300_offline.tar > gb300_install.sha256 && ls -lh)
 ```
 
-## 2. 安装、运行与权限
+把 `~/gb300-media/` 里的 **3 个文件**原样复制到每台托盘的 `/srv/gb300-media/`。每台都应有 `gb300_code.tar.gz`、`gb300_offline.tar` 和 `gb300_install.sha256`。不用再单独拷贝镜像或源码。
 
-- **安装需要 root 或 sudo**。安装脚本会重启 DCGM 服务。
-- **测试可以用非 root 账号**。须能运行 Docker 和 GPU 测试，读取 BMC、NVMe、内核及 DCGM 日志，写入配置、报告及日志目录。
-- **T01 必须能免密 SSH 到全部 18 台，含自身**。下例假设各机执行账号同名，详见[账号和内网](docs/测试详细手册.md#账号和内网)。
+## 2. 安装、测试和回传结果
 
-### 每台托盘安装一次
+### 第一步　18 台托盘各装一次
 
-排空任务后执行。若获准用 root 发起测试，**仅在 T01** 将最后一条命令改为 `sudo bash offline_bundle/install_on_gb300.sh --dcgm-root`。
+**安装需要 root 或 sudo。** 确认其他任务已停，安装目录为空或尚未创建。每台执行下面这段，确认两个压缩包都显示 `OK`，并看到“解压完成”。
 
 ```bash
 cd /srv/gb300-media &&
@@ -46,10 +57,21 @@ sudo mkdir -p /opt/gb300_accept &&
 sudo tar -xzf gb300_code.tar.gz -C /opt/gb300_accept &&
 sudo tar -xf gb300_offline.tar -C /opt/gb300_accept &&
 cd /opt/gb300_accept &&
-sudo bash offline_bundle/install_on_gb300.sh
+echo "解压完成"
 ```
 
-### 在 T01 配置并预检
+留在这个终端，**按之后跑测试的账号选一条命令，每台只执行一次。**
+
+| 当前机器 | 执行命令 |
+|---|---|
+| T02～T18，以及用普通账号跑测试的 T01 | `sudo bash offline_bundle/install_on_gb300.sh` |
+| 获准用 root 跑测试的 T01 | `sudo bash offline_bundle/install_on_gb300.sh --dcgm-root` |
+
+安装会重启 DCGM 服务。等 18 台都显示 **“安装完成，请在主控执行整柜预检。”** 再继续。以下操作只在 T01 做。
+
+### 第二步　T01 填配置，检查能不能开跑
+
+**测试可以用普通账号。** 账号要能免密 SSH 到全部 18 台（含自己），能运行 Docker、读取硬件信息和系统日志，能写入配置、日志及报告。下例假设各机账号同名。权限不足时先看[账号和内网](docs/测试详细手册.md#账号和内网)。
 
 ```bash
 cd /opt/gb300_accept
@@ -58,67 +80,84 @@ cp -n configs/hosts.txt.example configs/hosts.txt
 cp -n configs/site.example.json configs/site.json
 ```
 
-按[现场配置](docs/测试详细手册.md#现场配置)填写两个文件。`hosts.txt` 按 T01～T18 顺序每行一个管理地址。`site.json` 填本柜资产、固件、凭证编号、盘位、网络、管理接口和仪表。需要认证时按[仪表说明](docs/测试详细手册.md#供电液冷与告警)设置环境变量。
+用编辑器打开下面两个文件，填本柜的实际数据。已有配置会保留，核对即可。
+
+- `configs/hosts.txt` 按 T01 到 T18 的顺序填管理地址，一行一台，第一行填本机。
+- `configs/site.json` 按[配置示例](docs/测试详细手册.md#现场配置)填机柜和固件信息、凭证编号、盘位、网络、管理接口和仪表。需要登录仪表时先[输入账号和密码](docs/测试详细手册.md#供电液冷与告警)。
+
+预检前备好 108 个测试 IP、实时管理和仪表接口。54 块盘每块放一份[实际写满至少 4 GiB 的 `probe.bin`](docs/测试详细手册.md#盘位与测试文件)。
 
 ```bash
 export SSH_USER="$(id -un)"
-export SESSION_ID="$(date +%Y%m%d_%H%M%S)"
-echo "请记录本次 SESSION_ID=$SESSION_ID"
-bash run_gb300.sh --check --mode cluster
+bash run_gb300.sh --check --mode cluster && echo "整柜预检通过"
 ```
 
-### 在 T01 启动整柜测试
+应看到 **18/18 台连通、10 个模块均为 `READY`、最后一行“整柜预检通过”**。有 `BLOCKED` 就按该行提示补齐，再跑这段预检。
 
-记下 `SESSION_ID`。预检通过且显示 **18/18 台连通、10 个模块均为 `READY`** 后，在同一终端运行总入口，无需逐个启动子脚本。
+### 第三步　T01 一次跑完重启前的 9 项
+
+确认整柜空闲、供电和液冷正常，并安排好监护。在刚才的终端执行，**记下屏幕上的测试编号**，重启后要用。长稳测试需要连续满载 12 小时，请保持终端运行。
 
 ```bash
-bash run_gb300.sh --full
+export SESSION_ID="$(date +%Y%m%d_%H%M%S)"
+echo "本次测试编号 $SESSION_ID"
+bash run_gb300.sh --full &&
+sed -n '/模块完成情况/,+10p' "reports/session_$SESSION_ID/GB300_NVL72_验收总结报告_$SESSION_ID.txt"
 ```
 
-### 重启后复验并回传结果
+正常结束时会列出 10 项状态。**00～08 都是 `PASS`，只有 09 是 `NOT_RUN`，才安排重启。** 此时总评仍会显示 `INCOMPLETE`。保留整个 `reports/` 目录，先不要回传自动生成的压缩包。若看到 `[WARN]` 或中断提示，先按[失败后续测](docs/测试详细手册.md#失败后续测)处理。
 
-`--full` 跑到 04 为止。确认 `reports/session_<编号>/` 的总结报告中 **00～08 九项均为 `PASS`**，保存会话目录，再按获批流程重启全部 18 台。脚本不会自动重启。
+### 第四步　重启全部 18 台，回到 T01 做最后一项
 
-恢复后用原账号登录 T01，重新设置所需的仪表凭证。输入重启前记录的编号，**不要重跑 00 或 `--full`**。
+脚本不会重启机器。按获批流程完成重启，等网络、存储和 GPU 服务恢复。用原账号登录 T01，按需重新输入[仪表凭证](docs/测试详细手册.md#供电液冷与告警)。**不要再跑 `--full` 或 00**，否则要从头测。
 
 ```bash
 cd /opt/gb300_accept
 export SSH_USER="$(id -un)"
-read -r -p '重启前的 SESSION_ID（不带 session_）> ' SESSION_ID
+read -r -p '输入重启前的测试编号，例如 20261229_083000 > ' SESSION_ID
 export SESSION_ID
 SESSION="reports/session_$SESSION_ID"
-bash run_gb300.sh --check --mode cluster &&
-bash run_gb300.sh 09 &&
-cat "$SESSION/GB300_NVL72_验收总结报告_$SESSION_ID.txt"
+ls "$SESSION"/00_env_inventory_*/run_data.json "$SESSION"/04_burnin_stability_*/run_data.json
 ```
 
-确认十项全部通过、硬件无缺测并复核人工凭证后，在同一终端[重新打包并校验](docs/测试详细手册.md#结果与交付)。
+确认列出了 00 和 04 的记录。若提示找不到文件，先核对编号和目录。找到后在同一终端执行。
+
+```bash
+bash run_gb300.sh --check --mode cluster &&
+bash run_gb300.sh 09 &&
+grep '整柜自动总评' "$SESSION/GB300_NVL72_验收总结报告_$SESSION_ID.txt"
+```
+
+### 第五步　T01 打包，回传两个文件
+
+查看“整柜自动总评”这一行。确认 **`PASS` 且已执行 `10/10` 模块**，按[结果与交付](docs/测试详细手册.md#结果与交付)核对人工凭证和报告提示后，在同一终端执行。
 
 ```bash
 pkg="GB300_NVL72_交付结果包_$SESSION_ID.tar.gz"
 bash run_gb300.sh --pack "$SESSION" &&
-(cd reports && sha256sum -c "$pkg.sha256" && tar -tzf "$pkg" >/dev/null && ls -lh "$pkg" "$pkg.sha256")
+(cd reports && sha256sum -c "$pkg.sha256" && tar -tzf "$pkg" >/dev/null &&
+echo "校验通过，请回传以下两个文件" && realpath "$pkg" "$pkg.sha256")
 ```
 
-**回传 T01 上 `/opt/gb300_accept/reports/` 中最后列出的两个文件**，即结果包 `.tar.gz` 和校验文件 `.tar.gz.sha256`。重启前自动生成的包缺少 09。
+最后会打印两个完整路径，默认都在 **`/opt/gb300_accept/reports/`**。把列出的 `.tar.gz` 结果包和 `.tar.gz.sha256` 校验文件一起回传。报告、Excel 和原始日志已装在包里。
 
 ## 3. 注意事项
 
-- 提前安排整柜独占和现场监护，核准供电、液冷、温度及保护阈值。长稳需连续满载 **12 小时**，其他测试、安装和重启另留时间。
-- 开测前为 54 块盘各准备一份[实际写满至少 4 GiB 的测试文件](docs/测试详细手册.md#盘位与测试文件) `probe.bin`，配好 108 个测试 IP 和实时管理、供电、液冷接口。磁盘测试默认只读，系统盘不做写入测试。
-- 发现告警、失联或保护停载时，先确认负载停止。保留原会话，按[故障定位](docs/测试详细手册.md#故障定位)和[失败后续测](docs/测试详细手册.md#失败后续测)处理。压缩包生成成功不代表测试通过，回传故障包时注明未完成项。
+- **留足时间。** 12 小时只算长稳，其他测试和重启另计。磁盘默认只读，只有明确授权的数据盘可以加测写入。
+- **中途停止**时先确认负载已停，保留测试编号和报错。按[故障定位](docs/测试详细手册.md#故障定位)和[失败后续测](docs/测试详细手册.md#失败后续测)处理。即使失败也可能生成压缩包，不能据此判断通过。
+- **备用命令不用跟着跑。** `--check-bundle` 只用于单独复查下载，`--run` 用于补测，`--report` 用于重新生成报告。`--all-perf` 只跑到 03，不能代替 `--full`。其他用法见[命令速查](docs/测试详细手册.md#常用命令)。
 
 ## 4. 测试覆盖范围
 
 | 执行顺序 | 测试对象 | 主要检查内容 |
 |---|---|---|
-| 00 | 整柜清点与多机启动 | 硬件、固件、交换托盘、BMC、供电和管理设备，实际启动 MPI、DCGM 和 72 卡 torchrun |
-| 01 | 72 张 GPU | 逐卡健康、BF16/FP8/FP4 算力、HBM 显存、CPU 与 GPU 互联、整柜 HPL-MxP |
-| 02 | NVLink 与集合通信 | 5,112 个有向卡对，4/8/64/72 卡 NCCL、NVSHMEM 和 NVLoom 压力 |
-| 05 | 36 颗 Grace CPU | 每颗单核峰值、2,592 核逐核验算、全核矩阵压测 |
-| 06 | LPDDR5X 主存 | 本地、跨路和双路带宽，80% 内存读写校验及硬件错误 |
-| 07 | 54 块 NVMe | 盘位、SMART、PCIe、顺序读与随机读，仅获授权的数据盘增加写测 |
-| 08 | 外部网络 | 72 条 CX-8 RDMA 链路的吞吐与延迟、36 个 BF3 端口的 TCP 吞吐、双向及并发测试 |
-| 03 | 峰值功耗与液冷 | 脉冲和持续满载，监测功率、温度、流量、压差、漏液及冗余 |
-| 04 | 12 小时整柜长稳 | GPU、通信、CPU、内存和磁盘同时加压，结束后复验计算和通信 |
-| 09 | 重启恢复 | 逐台确认已重启，核对设备、Fabric、IMEX，复测计算、通信、磁盘和网络 |
+| 00 | 整柜清点 | 设备和固件是否齐全，交换托盘、管理设备和供电是否正常，72 卡能否一起启动 |
+| 01 | 72 张 GPU | 逐卡诊断，测 BF16、FP8、FP4 算力、显存带宽、CPU 与 GPU 互联和整柜计算 |
+| 02 | GPU 互联 | 每张卡都和其余 71 张卡通信，检查 4、8、64、72 卡的通信速度和数据正确性 |
+| 05 | 36 颗 Grace CPU | 测每颗 CPU 的单核速度，逐一校验 2,592 个核，再做全核压测 |
+| 06 | 主存 | 测本地和跨 CPU 内存带宽，读写校验 80% 的内存 |
+| 07 | 54 块 NVMe | 查盘位、健康和链路速度，测顺序读、随机读，仅获授权的数据盘加测写入 |
+| 08 | 外部网络 | 测 72 条 CX-8 链路和 36 个 BF3 端口的双向、并发吞吐，另测 RDMA 延迟 |
+| 03 | 供电与液冷 | 在峰值负载下监测功耗、温度、流量、压差、漏液和供电冗余 |
+| 04 | 12 小时长稳 | GPU、CPU、内存、磁盘和通信同时加压，结束后复查计算和通信 |
+| 09 | 重启恢复 | 确认每台都重启过，检查设备是否丢失，复测计算、通信、磁盘和网络 |
