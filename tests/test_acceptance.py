@@ -8,15 +8,21 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import hashlib
 import tempfile
 import unittest
 from unittest.mock import patch
 
-import acceptance as runner
-import checks as ck
-import modules
-import power
-import extras
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gb300 import acceptance as runner
+from gb300 import checks as ck
+from gb300 import modules
+from gb300 import power
+from gb300 import extras
+from gb300 import preflight
 
 HOSTS = [f"192.0.2.{i}" for i in range(1, 19)]
 
@@ -58,9 +64,67 @@ def links():
 
 class Checks(unittest.TestCase):
     def test_examples(self):
-        base = Path(__file__).resolve().parent
+        base = Path(__file__).resolve().parent.parent / "configs"
         self.assertEqual(len(runner.hosts_from((base/"hosts.txt.example").read_text())),18)
         self.assertEqual(runner.load_site(base/"site.example.json")["burnin_min_seconds"],43200)
+
+    def test_preflight_bundle_and_checks(self):
+        self.assertEqual(ck.nvswitch_health("System Health: OK\n")[0], "PASS")
+        self.assertEqual(ck.nvswitch_health("Fan1: Critical Fault\n")[0], "FAIL")
+        pre_ib = "mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=10\n"
+        post_ib = "mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=12\n"
+        res_ok, rows = ck.ib_counters_delta(pre_ib, post_ib)
+        self.assertEqual(res_ok[0], "PASS")
+        self.assertEqual(rows[0]["rate_gbps"], 800.0)
+        self.assertEqual(rows[0]["fec_err_delta"], 2)
+        post_down = "mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=1 | fec_err=12\n"
+        self.assertEqual(ck.ib_counters_delta(pre_ib, post_down)[0][0], "FAIL")
+        msum = ck.bandwidth_matrix_summary(matrix(["device_to_device_memcpy_write_ce"], 4, 825),
+                                           "device_to_device_memcpy_write_ce", 4)
+        self.assertEqual(msum["valid_pairs"], 12)
+        self.assertEqual(msum["failed_pairs"], 0)
+        self.assertEqual(msum["mean_gbs"], 825.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "offline_bundle"
+            self.assertFalse(preflight.check_bundle(bdir)["exists"])
+            (bdir / "debs").mkdir(parents=True)
+            (bdir / "sources").mkdir(parents=True)
+            (bdir / "apt_arm64").mkdir(parents=True)
+            f1 = bdir / "debs" / "cuda-keyring_1.1-1_all.deb"
+            f2 = bdir / "debs" / "nvidia-hpc-benchmarks-local-repo-ubuntu2404-26.11_1.0-1_arm64.deb"
+            f3 = bdir / "sources" / "nvbandwidth-v1.0.0.tar.gz"
+            f4 = bdir / "sources" / "STREAM-master.tar.gz"
+            f5 = bdir / "apt_arm64" / "fio_3.36_arm64.deb"
+            for p in (f1, f2, f3, f4, f5):
+                p.write_bytes(b"offline-payload")
+            digest = hashlib.sha256(b"offline-payload").hexdigest()
+            (bdir / "SHA256SUMS").write_text(
+                f"{digest}  debs/cuda-keyring_1.1-1_all.deb\n"
+                f"{digest}  sources/STREAM-master.tar.gz\n",
+                encoding="utf-8",
+            )
+            rep = preflight.check_bundle(bdir, verify_hash=True)
+            self.assertTrue(rep["ready"])
+            self.assertTrue(rep["sha256_ok"])
+            self.assertIn("fio", rep["apt_matched"])
+            f4.write_bytes(b"corrupted")
+            rep_bad = preflight.check_bundle(bdir, verify_hash=True)
+            self.assertFalse(rep_bad["sha256_ok"])
+            self.assertFalse(rep_bad["ready"])
+
+        fake_probe = [{
+            "reachable": True,
+            "cmds": {"nvidia-smi", "nvidia-imex-ctl", "dcgmi", "nvcc", "mpirun", "nvbandwidth",
+                     "cutlass_profiler", "stream", "stress-ng", "numactl", "nvme", "fio",
+                     "iperf3", "ib_write_bw", "ib_write_lat", "ipmitool", "gcc"},
+            "files": {"hpl-mxp.sh", "gemm_tests.sh", "nccl_tests.sh", "nvshmem_device_tests.sh"},
+            "MULTINODE_PLUGIN": "1",
+            "PYTORCH": "0",
+            "services": {},
+        }]
+        mods = preflight.evaluate_modules(fake_probe, runner.DEFAULTS.copy())
+        self.assertTrue(all(v[0] == "READY" for v in mods.values()))
 
     def test_fio(self):
         results = []
@@ -312,7 +376,7 @@ class Rack(unittest.TestCase):
     def test_successful_rack_and_archives(self):
         run = self.make()
         self.assertEqual(self.execute(run),0,[r for r in run.records if not r["optional"] and r["status"]!="PASS"][:2])
-        with tarfile.open(next(run.report.glob("*.tar.gz"))) as tf:
+        with tarfile.open(next((run.report/"02_comm_nvlink").glob("*.tar.gz"))) as tf:
             self.assertEqual(len([p for p in tf.getnames() if p.endswith(".tar.gz")]),18)
             summary = json.load(tf.extractfile(f"{run.name}/summary.json"))
             self.assertEqual(set(summary["trays"].values()), {"PASS"})
@@ -440,7 +504,8 @@ class Rack(unittest.TestCase):
             if args[0] in ("nvidia-imex-ctl", "nvidia-smi") and "-x" not in args:
                 return original(h, args)
             if "-x" in args:
-                card = "<gpu><gpu_fabric><state>Completed</state><status>Success</status></gpu_fabric></gpu>"
+                card = ("<gpu><fabric><state>Completed</state><status>Success</status>"
+                        "<clusterUuid>11111111-2222-3333-4444-555555555555</clusterUuid></fabric></gpu>")
                 return 0,"<log>"+card*4+"</log>"
             values = {"lscpu":"Socket(s): 2\nCPU(s): 144", "getconf":"65536", "dcgmi":"dcgmi 4.7.0",
                       "nvcc":"CUDA release 13.0", "cat":"MemTotal: 980000000 kB"}
@@ -448,6 +513,7 @@ class Rack(unittest.TestCase):
         self.reply = reply
         env = self.make("00_env")
         self.assertEqual(self.execute(env),0)
+        self.assertTrue(any(m["name"]=="same_domain_gpus" and m["value"]==72 for m in env.metrics))
         rebooted = True
         recovery = self.make("09_recovery")
         self.assertEqual(self.execute(recovery),0)
@@ -502,19 +568,25 @@ class Rack(unittest.TestCase):
                 return 0,"  65536   123456   0.00    395.75    5.3\n"
             if args[0]=="ib_write_lat":
                 return 0," 8       2000          3.81           6.42         3.95               3.96           0.12             4.07\n"
+            if args[0]=="ping":
+                return 0,"3 packets transmitted, 3 received, 0% packet loss\n"
+            if args[0]=="bash" and "/sys/class/infiniband" in " ".join(args):
+                return 0,"mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=0\n"
             return 0,"data"
         self.reply = reply
         run = self.make("08_network")
-        run.site["network"] = [dict(kind="tcp",addresses=HOSTS),
+        v6_hosts = [f"2001:db8::{i}" for i in range(1, 19)]
+        run.site["network"] = [dict(kind="tcp",addresses=v6_hosts),
                                dict(kind="rdma",device="mlx5_0",addresses=HOSTS)]
         run.online=HOSTS
-        with patch.object(subprocess,"Popen",self.fake_process), patch("extras.time.sleep"):
+        with patch.object(subprocess,"Popen",self.fake_process), patch("gb300.extras.time.sleep"):
             extras.network(run)
         self.assertEqual(run.status(),"PASS")
         for name in ("iperf3","ib_write_bw"):
             self.assertEqual(len([c for _,c in self.calls if c[0]==name]),36)
         self.assertEqual(len([c for _,c in self.calls if c[0]=="ib_write_lat"]),18)
         self.assertTrue(any(m["name"]=="rdma_8b_avg_lat_us" for m in run.metrics))
+        self.assertTrue(any(m["name"]=="negotiated_rate_gbps" and m["value"]==800.0 for m in run.metrics))
 
     def test_meter_and_no_hidden_password(self):
         import threading

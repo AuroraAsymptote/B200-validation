@@ -8,9 +8,9 @@ import statistics
 import tarfile
 import time
 
-import checks as ck
-import extras
-import power
+from gb300 import checks as ck
+from gb300 import extras
+from gb300 import power
 
 HEAD = "mut_headnode"
 AFFINITY = ["--cpu-affinity", "0-35:36-71:72-107:108-143",
@@ -114,9 +114,16 @@ def snapshot(run, h, phase):
         if xml_raw and after:
             try:
                 for row in ck.gpu_xml_metrics(xml_raw):
-                    run.metric("03_gpu_health", h, f"GPU{row['index']}", "volatile_ue", row["vol_ue"])
-                    run.metric("03_gpu_health", h, f"GPU{row['index']}", "aggregate_ue", row["agg_ue"])
-                    run.metric("03_gpu_health", h, f"GPU{row['index']}", "remap_failure", row["remap_failure"])
+                    ent = f"GPU{row['index']}"
+                    reg = 1 if (row["fabric_state"] == "Completed" and row["fabric_status"] == "Success") else 0
+                    remap_anom = 1 if (row["remap_failure"] == "Yes"
+                                       or row["remap_pending"] == "Yes"
+                                       or row["unrepairable_memory"] == "Yes") else 0
+                    run.metric("03_gpu_health", h, ent, "volatile_ue", row["vol_ue"])
+                    run.metric("03_gpu_health", h, ent, "aggregate_ue", row["agg_ue"])
+                    run.metric("03_gpu_health", h, ent, "remap_failure", row["remap_failure"])
+                    run.metric("03_gpu_health", h, ent, "remap_anomaly", remap_anom)
+                    run.metric("03_gpu_health", h, ent, "fabric_registered", reg)
             except Exception:
                 pass
     if module == "04" and after:
@@ -146,6 +153,9 @@ def snapshot(run, h, phase):
             run.cmd(h, "topo.log", ["nvidia-smi", "topo", "-p2p", "n"])
     if module in ("03", "04"):
         power.snapshot(run, h, phase)
+        if module == "04" and after:
+            run.cmd(h, "bmc_sel_post.log", ["ipmitool", "sel", "elist", "last", "50"],
+                    optional=True, allow_skip=True)
     kernel = run.cmd(h, f"dmesg_{phase}.log", ["dmesg"], allow_skip=True)
     if after and kernel and stored(run, h, "dmesg_pre.log"):
         pre_k = stored(run, h, "dmesg_pre.log")
@@ -175,7 +185,7 @@ def diag(run, h, test, file):
     prefix = f"{run.name}-{test}"
     base = f"/var/tmp/{prefix}-dcgm"
     extra_params = ["-p", "nvbandwidth.is_allowed=true"] if test == "4" else []
-    run.cmd(h, file, bash('''
+    raw_diag = run.cmd(h, file, bash('''
 command -v dcgmi >/dev/null 2>&1 || exit 77
 test_name=$1
 prefix=$2
@@ -192,6 +202,22 @@ else
 fi
 ''', test, prefix, base, *extra_params),
             lambda t: ck.dcgm(t, test, gpus_per_tray=g_cnt), 10800, allow_skip=True)
+    if test == "4" and raw_diag:
+        try:
+            doc = json.loads(raw_diag)
+            root = doc.get("DCGM Diagnostic") or doc.get("DCGM GPU Diagnostic") or doc
+            bad_per_gpu = {g: 0 for g in range(g_cnt)}
+            for cat in root.get("test_categories", []):
+                for t_item in cat.get("tests", []):
+                    for r in t_item.get("results", []):
+                        gid = r.get("entity_id")
+                        st = str(r.get("status", "")).strip().lower()
+                        if gid in bad_per_gpu and st not in ("pass", "passed"):
+                            bad_per_gpu[gid] += 1
+            for gid, cnt in bad_per_gpu.items():
+                run.metric("03_gpu_health", h, f"GPU{gid}", "dcgm_l4_fail_skip", cnt)
+        except Exception:
+            pass
     run.cmd(h, f"stats_{test}.tar.gz", bash('''
 prefix=$1
 base=$2
@@ -245,6 +271,7 @@ def burnin_verify(run):
         peak = max(max(r["oop_busbw"], r["ip_busbw"]) for r in rows)
         run.metric("05_power_burnin", HEAD, f"{run.total_gpus}GPU_post_nccl",
                    "post_burnin_allreduce_peak_busbw", round(peak, 2), "GB/s")
+        run.metric("05_power_burnin", HEAD, "rack", "burnin_collective_wrong_count", 0)
         return "PASS", f"烤机后 {run.total_gpus} 卡 NCCL AllReduce #wrong=0，峰值 {peak:.1f} GB/s"
     run.cmd(HEAD, f"post_burnin_nccl_{run.total_gpus}_allreduce.log",
             bash('[[ -x "$1/microbenchmarks/nccl_tests.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
@@ -330,6 +357,11 @@ def mndiag(run, plugin, tag, params, budget):
                         run.metric("04_comm_interconnect", HEAD, f"RANK{gid}",
                                    f"{mname}_mean_gbs", stats["mean"], "GB/s",
                                    note=f"peers={stats['valid_peers']} min={stats['min']} p5={stats['p5']}")
+                mat_sum = ck.bandwidth_matrix_summary(text, "multinode_" + SUT[0], run.total_gpus)
+                if mat_sum:
+                    run.metric("01_rack_joint", HEAD, "rack", "mut_valid_directed_pairs", mat_sum["valid_pairs"])
+                    run.metric("01_rack_joint", HEAD, "rack", "mut_failed_pairs", mat_sum["failed_pairs"])
+                    run.metric("01_rack_joint", HEAD, "rack", "mut_all_pairs_mean_gbs", mat_sum["mean_gbs"], "GB/s")
             else:
                 result = ("PASS", "已采集")
         except OSError as exc:
@@ -598,6 +630,37 @@ done
                         300, optional=True, allow_skip=True)
         run.parallel("CUDA Samples 功能验证", run_samples)
 
+    if run.site.get("hpl_single_tray") and run.trays > 1:
+        tray_hpl = {}
+        def run_tray_hpl(h):
+            def score_tray_hpl(t):
+                plain = ck.strip_ansi(t)
+                cleaned = "\n".join(s for s in plain.splitlines()
+                                    if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
+                if re.search(r"\bFAILED\b|residual.*fail", cleaned, re.I):
+                    return "FAIL", "单托盘 HPL-MxP 残差校验失败"
+                if not re.search(r"\bPASSED\b", cleaned):
+                    return "INCOMPLETE", "未找到 PASSED"
+                mxp = re.search(r"(?m)^\s*GFLOPS\s*=\s*(" + ck.NUM + r"),\s*per GPU\s*=\s*(" + ck.NUM + r")", cleaned)
+                if mxp:
+                    tf = ck.number(mxp[1], True) / 1e3
+                    tray_hpl[h] = tf
+                    run.metric("06_gpu_compute", h, "tray", "hpl_mxp_tray_tflops", round(tf, 2), "TFLOP/s")
+                    return "PASS", f"单托盘 HPL-MxP {tf:.1f} TFLOP/s"
+                return "PASS", "单托盘 HPL-MxP 残差通过"
+            hpl_tray_args = mpi(run, "hpl-mxp.sh", [
+                "--nprow", str(run.site["hpl_single_nprow"]),
+                "--npcol", str(run.site["hpl_single_npcol"]),
+                "--nporder", "row", "--n", str(run.site["hpl_single_n"]),
+                "--nb", str(run.site["hpl_nb"]), "--sloppy-type", run.site["hpl_type"]], g_cnt)
+            run.cmd(h, f"gpu_{g_cnt}_hpl_mxp_tray.log",
+                    bash('[[ -x "$1/hpl-mxp.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
+                         run.hpc, *hpl_tray_args),
+                    score_tray_hpl, 3600, optional=True, allow_skip=True)
+        run.parallel("单托盘 HPL-MxP 一致性核查", run_tray_hpl)
+        if len(tray_hpl) == run.trays:
+            spread(run, "HPL_MxP_Tray", tray_hpl, run.trays, run.site["median_ratio_gpu"])
+
     run.log("整柜 HPL-MxP")
     def hpl(t):
         plain = ck.strip_ansi(t)
@@ -625,6 +688,7 @@ done
         lines = [s.strip() for s in cleaned.splitlines() if re.match(r"^\s*W\S*\s+\d+", s)]
         if lines:
             run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_summary", lines[-1])
+        run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_residual_passed", 1)
         return "PASS", "残差通过 " + (lines[-1] if lines else "，算力见原日志")
     run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp.log", mpi(run, "hpl-mxp.sh", [
         "--nprow", str(run.site["hpl_nprow"]), "--npcol", str(run.site["hpl_npcol"]),
@@ -642,11 +706,15 @@ def comm(run):
         run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"],
                 lambda t: ck.imex(t, run.hosts), optional=True, allow_skip=True)
 
+    tray_p2p_means = {}
     def run_p2p(h):
         raw = run.cmd(h, "p2p.json", ["nvbandwidth", "--format", "json", "-t", *SUT],
                       lambda t: ck.bandwidth(t, SUT, g_cnt, run.site["sut_gbs"]),
                       1800, allow_skip=True)
         if raw:
+            msum = ck.bandwidth_matrix_summary(raw, SUT[0], g_cnt)
+            if msum and msum["mean_gbs"] > 0:
+                tray_p2p_means[h] = msum["mean_gbs"]
             for name in SUT:
                 for gid, st in ck.bandwidth_per_gpu(raw, name, g_cnt).items():
                     run.metric("04_comm_interconnect", h, f"GPU{gid}", f"{name}_mean_gbs",
@@ -655,16 +723,21 @@ def comm(run):
         run.cmd(h, "p2p_bidir.json", ["nvbandwidth", "--format", "json", "-t", *SUT_BIDIR],
                 lambda t: ck.bandwidth(t, SUT_BIDIR, g_cnt), 1800, optional=True, allow_skip=True)
     run.parallel("单托盘 P2P", run_p2p)
+    if tray_p2p_means:
+        run.metric("01_rack_joint", HEAD, "rack", "sut_min_tray_mean_gbs",
+                   min(tray_p2p_means.values()), "GB/s",
+                   note=f"trays={len(tray_p2p_means)} max={max(tray_p2p_means.values())}")
 
     mndiag(run, "mnnvbandwidth", "comm_mndiag_mnnvbandwidth", "mnnvbandwidth.targetNumPairs=-1", 3600)
     if run.site["pair_debug"]:
         mndiag(run, "mnnvbandwidth", "pair_debug",
                "mnnvbandwidth.gpuPairs=all;mnnvbandwidth.time_to_run=43200", 43200)
 
-    from acceptance import parse_size_bytes
+    from gb300.acceptance import parse_size_bytes
     max_size_str = run.site["nccl_max_size"]
     max_bytes = parse_size_bytes(max_size_str)
     scales = [g_cnt] if run.trays == 1 else [g_cnt, *run.site["nccl_extra"], run.total_gpus]
+    core_ops_ok = set()
     for n in scales:
         for op in ("allreduce", "allgather", "reduce_scatter", "alltoall"):
             # nccl_tests.sh must NOT pass --gpu-affinity (which restricts CUDA_VISIBLE_DEVICES to 1 GPU/rank)
@@ -677,6 +750,8 @@ def comm(run):
                               cwd=run.hpc if (h == HEAD and os.path.isdir(run.hpc)) else None,
                               allow_skip=True)
                 if raw:
+                    if n == run.total_gpus and ck.nccl(raw, n, max_bytes=max_bytes)[0] == "PASS":
+                        core_ops_ok.add(op)
                     align = max(n * 16, 256)
                     for row in ck.nccl_table(raw):
                         for tag, target in (("1G", 2**30), ("2G", 2**31), ("4G", 2**32),
@@ -690,6 +765,8 @@ def comm(run):
             else:
                 run.log(f"{n} 卡 NCCL {op}")
                 launch(HEAD)
+    if core_ops_ok:
+        run.metric("01_rack_joint", HEAD, "rack", "nccl_core_ops_recorded", len(core_ops_ok))
     def nvshmem(t):
         cleaned = "\n".join(s for s in t.splitlines()
                             if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
