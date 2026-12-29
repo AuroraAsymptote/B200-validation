@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from gb300 import checks as ck
 from gb300 import modules
+from gb300 import specs
 
 HEAD = "mut_headnode"
 MODULES = ("00_env", "01_gpu", "02_comm_nvlink", "03_power", "04_burnin_12h",
@@ -41,6 +42,8 @@ DEFAULTS = {
     "min_driver_major": 580,
     "local_mode": False,
     "burnin_min_seconds": 43200,
+    "burnin_combined_host": True,
+    "burnin_combined_storage": True,
     "burnin_post_verify": True,
     "power_min_seconds": 600,
     "gpu_min_w": 1300,
@@ -51,12 +54,13 @@ DEFAULTS = {
     "median_ratio_gpu": 0.95,
     "median_ratio_host": 0.90,
     "hpl_single_tray": True,
-    "hpl_single_n": 221184,
+    "hpl_single_n": 294912,
     "hpl_single_nprow": 2,
     "hpl_single_npcol": 2,
-    "hpl_n": 884736,
+    "hpl_n": 1327104,
     "hpl_nb": 2048,
     "hpl_type": "FP16",
+    "hpl_extra_fp8": True,
     "hpl_nprow": 8,
     "hpl_npcol": 9,
     "nccl_max_size": "16G",
@@ -69,11 +73,14 @@ DEFAULTS = {
     "fio_dir": "",
     "fio_dirs": [],
     "fio_allow_write": False,
+    "rdma_msg_size": 1048576,
+    "scaleout_nccl": False,
     "network": [],
     "meters": [],
     "switches": [],
     "nmx_url": "",
     "cutlass_bin": "cutlass_profiler",
+    "gemm_mnk": 16384,
     "gemm_rounds": 3,
     "kernels": {},
     "minima": {},
@@ -188,11 +195,21 @@ class Run:
         if not re.fullmatch(r"[a-zA-Z_][\w.-]*", self.user) or not self.hpc.startswith("/"):
             raise ValueError("请检查 SSH_USER / HPC_BENCH_DIR")
         self.started = stamp()
-        self.name = f"gb300_{module}_" + dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        now_dt = dt.datetime.now()
+        run_ts = now_dt.strftime("%Y%m%d_%H%M%S")
+        self.session_id = os.environ.get("SESSION_ID") or run_ts
         self.log_base = Path(os.environ["LOG_BASE"]).resolve()
-        self.root = self.log_base / module / self.name
         self.report = Path(os.environ["REPORT_DIR"]).resolve()
-        self.module_report = self.report / module
+        self.session_dir = Path(
+            os.environ.get("SESSION_DIR") or (self.report / f"session_{self.session_id}")
+        ).resolve()
+        prefix = specs.module_dir_prefix(module)
+        candidate = f"{prefix}_{run_ts}"
+        if (self.session_dir / candidate).exists() or (self.log_base / f"session_{self.session_id}" / candidate).exists():
+            candidate = f"{prefix}_{run_ts}_{now_dt.strftime('%f')}"
+        self.name = candidate
+        self.root = self.log_base / f"session_{self.session_id}" / self.name
+        self.module_report = self.session_dir / self.name
         self.head = self.root / HEAD
         self.hostfile = self.root / "hosts.txt"
         self.online = []
@@ -346,7 +363,8 @@ class Run:
         counts = Counter(r["status"] for r in self.records if not r["optional"])
         opt_counts = Counter(r["status"] for r in self.records if r["optional"])
         self.log(f"{status}  已识别托盘 {len(self.online)}/{self.trays}  逐项结果见 summary.csv")
-        summary = dict(run=self.name, started=self.started, finished=stamp(), status=status,
+        summary = dict(run=self.name, module=self.module, module_title=specs.module_title(self.module),
+                       session_id=self.session_id, started=self.started, finished=stamp(), status=status,
                        requested_seconds=self.seconds, trays=by_host, head=self.status(HEAD),
                        counts=dict(counts), optional_counts=dict(opt_counts),
                        site=self.site, snapshot=self.snapshot,
@@ -390,18 +408,36 @@ class Run:
                 if r["status"] != "PASS" or r["detail"] != "已采集":
                     flag = "选测 " if r["optional"] else ""
                     print(f"{flag}{r['host']} {r['item']} {r['status']} {r['detail']}", file=f)
-        dest = self.module_report / self.name
-        tmp = dest.with_suffix(".tar.gz.part")
+        tar_dest = self.module_report / "raw_logs_archive.tar.gz"
+        tmp = self.module_report / "raw_logs_archive.tar.gz.part"
         with tarfile.open(tmp, "w:gz", compresslevel=2) as tar:
             for path in self.root.iterdir():
                 if path.name != "raw":
                     tar.add(path, arcname=f"{self.name}/{path.name}")
-        tmp.replace(dest.with_suffix(".tar.gz"))
-        for ext in ("txt", "csv", "json"):
-            dest.with_suffix("." + ext).write_bytes((self.root / f"summary.{ext}").read_bytes())
-        (self.module_report / f"{self.name}_metrics.csv").write_bytes(
-            (self.root / "checklist_metrics.csv").read_bytes())
-        print(f"归档 {dest}.tar.gz\n初筛 {dest}.txt\n指标 {self.module_report}/{self.name}_metrics.csv",
+        tmp.replace(tar_dest)
+        (self.module_report / "summary_report.txt").write_bytes((self.root / "summary.txt").read_bytes())
+        (self.module_report / "check_details.csv").write_bytes((self.root / "summary.csv").read_bytes()
+                                                               if (self.root / "summary.csv").is_file() else b"")
+        (self.module_report / "run_data.json").write_bytes((self.root / "summary.json").read_bytes())
+        (self.module_report / "metrics.csv").write_bytes((self.root / "checklist_metrics.csv").read_bytes())
+
+        extra_outputs = []
+        try:
+            from gb300 import excel_report, report_gen
+            xlsx_path = excel_report.generate_session_excel(self.session_dir)
+            if xlsx_path:
+                extra_outputs.append(f"表格 {xlsx_path}")
+            md_path, txt_path = report_gen.generate_session_report(self.session_dir)
+            if md_path:
+                extra_outputs.append(f"报告 {md_path} / {txt_path}")
+        except Exception as exc:
+            extra_outputs.append(f"汇总生成提示: {exc}")
+
+        print(f"测试目录 {self.module_report}\n"
+              f"初筛报告 {self.module_report / 'summary_report.txt'}\n"
+              f"实测指标 {self.module_report / 'metrics.csv'}\n"
+              f"原始归档 {tar_dest}"
+              + ("\n" + "\n".join(extra_outputs) if extra_outputs else ""),
               flush=True)
         return 130 if self.cancel.is_set() else (0 if status == "PASS" else 1)
 

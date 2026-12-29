@@ -24,6 +24,8 @@ export HPC_BENCH_DIR="${HPC_BENCH_DIR:-/opt/hpc-benchmarks}"
 export NVDEBUG_BIN="${NVDEBUG_BIN:-nvdebug}"
 export LOG_BASE="${LOG_BASE:-/var/log/gb300_acceptance}"
 export REPORT_DIR="${REPORT_DIR:-${REPO_ROOT}/reports}"
+export SESSION_ID="${SESSION_ID:-$(date +%Y%m%d_%H%M%S)}"
+export SESSION_DIR="${SESSION_DIR:-${REPORT_DIR}/session_${SESSION_ID}}"
 export DCGM_LOG_DIR="${DCGM_LOG_DIR:-/var/log/nvidia-dcgm}"
 export OFFLINE_BUNDLE_DIR="${OFFLINE_BUNDLE_DIR:-${REPO_ROOT}/offline_bundle}"
 
