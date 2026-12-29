@@ -1,6 +1,6 @@
 # gb300-test · GB300 NVL72 整柜验收
 
-**联网电脑下载一次 → 18 台计算托盘各装一次 → 从第一台托盘（T01）启动整柜测试 → 重启后复验 → 回传两个文件。**
+**联网电脑下载一次 → 只在第一台托盘（T01）批量部署 18 台 → 启动整柜测试 → 重启后复验 → 回传两个文件。**
 
 正常验收按第 1、2 节从上到下做。重启前跑 `--full`，重启后跑 `09`。第 4 节列出的测试会自动执行，无需逐项启动。配置和排障可查[测试详细手册](docs/测试详细手册.md)。
 
@@ -132,7 +132,7 @@ echo "下载完成，校验通过"
 
 </details>
 
-**现场还要提前安装以下软件。** 下载脚本不包含这些内容。 18 台都要提前装好 Ubuntu 24.04 ARM64（64 KiB 页）、GPU 驱动及配套 IMEX、CUDA 13 开发工具、DOCA/OFED、Docker、NVIDIA Container Toolkit、SSH 和批准的固件。版本和获取方式见[预装清单](docs/测试详细手册.md#离线依赖清单)。
+**现场预装项不在下载包里。** 18 台都要提前装好 Ubuntu 24.04 ARM64（64 KiB 页）、GPU 驱动及配套 IMEX、CUDA 13 开发工具、DOCA/OFED、Docker、NVIDIA Container Toolkit、SSH 和批准的固件。版本和获取方式见[预装清单](docs/测试详细手册.md#离线依赖清单)。
 
 **单独复查（备用）**　完整下载已经自动校验过。若不确定是否下齐，运行下面这段，看到“离线包复核通过”即可。
 
@@ -153,13 +153,15 @@ sha256sum gb300-test-offline.tar > gb300-test-offline.tar.sha256 &&
 ls -lh gb300-test-offline.tar gb300-test-offline.tar.sha256
 ```
 
-把最后列出的 **`gb300-test-offline.tar` 和 `gb300-test-offline.tar.sha256`** 从主目录复制到每台托盘的 `/srv/gb300-media/`。原始 ZIP 留在联网电脑上。
+把 **`gb300-test-offline.tar` 和 `gb300-test-offline.tar.sha256`** 复制到第一台计算托盘（T01）的 `/srv/gb300-media/`。**只给 T01 传这一份，其他 17 台由 T01 自动分发。**
 
 ## 2. 安装、测试和回传结果
 
-### 第一步　18 台托盘各装一次
+### 第一步 在 T01 部署整柜
 
-**安装需要 root 或 sudo。** 确认其他任务已停，`/opt/gb300-test/` 为空或尚未创建。每台执行下面这段，确认校验显示 `OK`，并看到“解压完成”。
+**只登录 T01。** 先排空整柜任务。下例使用同名普通账号，要求从 T01 免密 SSH 到 18 台（含自己），已核对主机指纹，且每台都能免密执行安装所需的 `sudo` 命令。用 root 跑测试或无法批量授权时，见[部署与权限](docs/测试详细手册.md#现场安装与权限)。
+
+首次部署，确认 T01 的 `/opt/gb300-test/` 为空或尚未创建。执行下面这段，看到 `OK` 和“解压完成”再继续。
 
 ```bash
 cd /srv/gb300-media &&
@@ -171,35 +173,38 @@ test -f run_gb300.sh &&
 echo "解压完成"
 ```
 
-留在这个终端，**按之后跑测试的账号选一条命令，每台只执行一次。**
-
-| 当前机器 | 执行命令 |
-|---|---|
-| T02～T18，以及用普通账号跑测试的 T01 | `sudo bash offline_bundle/install_on_gb300.sh` |
-| 获准用 root 跑测试的 T01 | `sudo bash offline_bundle/install_on_gb300.sh --dcgm-root` |
-
-安装会重启 DCGM 服务。等 18 台都显示 **“安装完成，请在主控执行整柜预检。”** 再继续。以下操作只在 T01 做。
-
-### 第二步　T01 填配置，检查能不能开跑
-
-**测试可以用普通账号。** 账号要能免密 SSH 到全部 18 台（含自己），能运行 Docker、读取硬件信息和系统日志，能写入配置、日志及报告。下例假设各机账号同名。权限不足时先看[账号和内网](docs/测试详细手册.md#账号和内网)。
+在同一个终端准备配置文件。以下命令给当前账号开通 T01 配置和报告目录的写权限。
 
 ```bash
-cd /opt/gb300-test
-umask 077
-cp -n configs/hosts.txt.example configs/hosts.txt
+cd /opt/gb300-test &&
+sudo mkdir -p reports &&
+sudo chown "$(id -un)" configs reports &&
+umask 077 &&
+cp -n configs/hosts.txt.example configs/hosts.txt &&
 cp -n configs/site.example.json configs/site.json
 ```
 
-用编辑器打开下面两个文件，填本柜的实际数据。已有配置会保留，核对即可。
+打开 `configs/hosts.txt`，把示例地址全部替换成实际管理 IP。**按 T01 到 T18 的顺序，一行一个，第一行是本机。** 保存后执行下面这段。
 
-- `configs/hosts.txt` 按 T01 到 T18 的顺序填管理地址，一行一台，第一行填本机。
-- `configs/site.json` 按[配置示例](docs/测试详细手册.md#现场配置)填机柜和固件信息、凭证编号、盘位、网络、管理接口和仪表。需要登录仪表时先[输入账号和密码](docs/测试详细手册.md#供电液冷与告警)。
+```bash
+cd /opt/gb300-test
+export SSH_USER="$(id -un)"
+bash run_gb300.sh --deploy
+```
+
+程序先检查 18 台，再补装缺少的软件、镜像和工具。**已就绪的托盘自动跳过。** 看到 **“整柜部署完成 18/18”** 再继续。若报错，按屏幕上的托盘号查看 `reports/deploy_*/` 下的日志，处理后重跑上面这段即可，无需重新解压。
+
+只想先看缺什么时，用 `bash run_gb300.sh --deploy --check-only`。正常部署已包含检查，无需单独跑。
+
+### 第二步　在 T01 填现场配置，检查能不能开跑
+
+继续使用同一账号。测试账号要能运行 Docker、读取硬件信息和系统日志，并能写入 `/var/log/gb300_acceptance/`，详见[账号和内网](docs/测试详细手册.md#账号和内网)。
+
+打开 `configs/site.json`，按[配置示例](docs/测试详细手册.md#现场配置)填机柜和固件信息、凭证编号、盘位、网络、管理接口和仪表。需要登录仪表时先[输入账号和密码](docs/测试详细手册.md#供电液冷与告警)。
 
 预检前备好 108 个测试 IP、实时管理和仪表接口。54 块盘每块放一份[实际写满至少 4 GiB 的 `probe.bin`](docs/测试详细手册.md#盘位与测试文件)。
 
 ```bash
-export SSH_USER="$(id -un)"
 bash run_gb300.sh --check --mode cluster && echo "整柜预检通过"
 ```
 

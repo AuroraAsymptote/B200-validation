@@ -42,6 +42,8 @@ usage() {
   ./run_gb300.sh --check-bundle [DIR]     仅检测离线下载包目录是否齐全 (含 SHA256 校验)
   ./run_gb300.sh --unit-test              运行离线回归单元测试套件
   ./run_gb300.sh --download [ARGS...]     调用离线依赖/镜像一键下载脚本 (在有网机执行)
+  ./run_gb300.sh --deploy [--check-only] [--dcgm-root]
+                                          在 T01 检查 18 台并补装缺项，可只检查或授权 T01 的 root MPI
   ./run_gb300.sh --all-perf               按推荐顺序运行全部功能与极限性能测试 (00,01,02,05,06,07,08,03)
   ./run_gb300.sh --full [BURNIN_SECONDS]  运行全部功能与极限性能测试 + 04 长稳压测 (默认 43200s)
   ./run_gb300.sh --run 01,02,05           按编号运行指定的一个或多个测试模块
@@ -341,6 +343,11 @@ case "$1" in
   --download|download)
     shift
     exec bash "${REPO_ROOT}/scripts/download_offline_deps.sh" "$@"
+    ;;
+  --deploy)
+    shift
+    cd "${REPO_ROOT}"
+    exec python3 -B -m gb300.deploy "$@"
     ;;
   --report|report)
     shift

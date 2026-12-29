@@ -376,6 +376,30 @@ exit 0
             p.stdin.close()
             self.assertEqual(p.wait(timeout=8),130)
 
+    def test_deploy_sends_only_missing_components(self):
+        from gb300 import deploy
+        image, other, _ = preflight.IMAGES
+        with tempfile.TemporaryDirectory() as d:
+            bundle = Path(d)
+            files = [*deploy.META, "images/" + image, "images/" + other,
+                     "apt_arm64/fio_1_arm64.deb", "apt_arm64/gcc_1_arm64.deb"]
+            for name in files:
+                (bundle/name).parent.mkdir(exist_ok=True)
+                (bundle/name).write_bytes(b"fixture")
+            digest = hashlib.sha256(b"fixture").hexdigest()
+            (bundle/"SHA256SUMS").write_text("".join(f"{digest}  {f}\n" for f in files))
+            for needs in (set(), {image, "apt", "deb:fio"}):
+                stream = io.BytesIO()
+                deploy.send_bundle(stream, bundle, needs)
+                stream.seek(0)
+                with tarfile.open(fileobj=stream) as tar:
+                    expected = set(deploy.META)
+                    if needs:
+                        expected.update(["images/" + image, "apt_arm64/fio_1_arm64.deb"])
+                    self.assertEqual(set(tar.getnames()), expected | {"tools/"+f for f in deploy.HELPERS} | {"SHA256SUMS"})
+                    listed = tar.extractfile("SHA256SUMS").read().decode().splitlines()
+                    self.assertEqual({line.split()[1] for line in listed}, expected)
+
     def test_bundle_exact_coverage(self):
         root = self.tmp
         self.assertFalse(preflight.check_bundle(root, True)["sha256_ok"])

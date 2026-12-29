@@ -21,7 +21,7 @@ APT::Architectures { "arm64"; };
 Acquire::Languages "none";
 Acquire::Retries "3";
 EOF
-if [[ "$mode" != install ]]; then
+if [[ "$mode" == download || "$mode" == check ]]; then
   touch "$work/status"
   echo "Dir::State::status \"$work/status\";" >> "$APT_CONFIG"
 fi
@@ -47,9 +47,28 @@ if [[ "$mode" == download ]]; then
 fi
 # No network sources, including during the actual installation.
 printf 'deb [trusted=yes arch=arm64] file:%s ./\n' "${root// /%20}" > "$work/sources.list"
-apt-get update --error-on=any
+export LC_ALL=C
+apt-get update --error-on=any >&2
 args=(--no-remove --no-install-recommends install "${dcgm[@]}" "${tools[@]}")
-apt-get -s "${args[@]}"
-if [[ "$mode" == install ]]; then
-  DEBIAN_FRONTEND=noninteractive apt-get -y "${args[@]}"
+if [[ "$mode" == check ]]; then
+  exec apt-get -s "${args[@]}"
+fi
+# On live trays keep the installed Ubuntu stack, in particular the OEM RDMA drivers.
+for spec in "${dcgm[@]}"; do
+  version=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "${spec%=*}" 2>/dev/null || :)
+  if [[ $version == "installed "* && $version != "installed ${spec#*=}" ]]; then
+    echo "DCGM 版本冲突，要求 $spec，当前 $version，请先核对现场版本" >&2
+    exit 1
+  fi
+done
+plan=$(apt-get -s --no-upgrade "${args[@]}")
+if grep -E '^Inst [^ ]+ \[|^Remv ' <<< "$plan" >&2; then
+  echo "依赖要求改动已装软件，请先核对现场版本" >&2
+  exit 1
+fi
+if grep -q '^Inst ' <<< "$plan"; then
+  awk '/^Inst / {print $2}' <<< "$plan"
+  if [[ "$mode" == install ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get -y --no-upgrade "${args[@]}"
+  fi
 fi
