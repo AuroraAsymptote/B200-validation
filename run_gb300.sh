@@ -116,7 +116,7 @@ run_sequence() {
   local mods=("$@")
   mkdir -p "${SESSION_DIR}"
   local batch_log="${SESSION_DIR}/batch_execution_${SESSION_ID}.log"
-  local overall_rc=0
+  local overall_rc=0 stopped_by="" state err
 
   echo "==========================================================================" | tee -a "$batch_log"
   echo "  GB300 验收会话: session_${SESSION_ID}" | tee -a "$batch_log"
@@ -125,6 +125,14 @@ run_sequence() {
   echo "==========================================================================" | tee -a "$batch_log"
 
   for m in "${mods[@]}"; do
+    state="${SESSION_DIR}/batch_${m}.status"
+    if [[ -n "$stopped_by" ]]; then
+      printf 'SKIP 模块 %s 因安全保护或人工中断停载，未启动 %s\n' "$stopped_by" "$m" | tee "$state" | tee -a "$batch_log"
+      continue
+    fi
+    # The module removes this marker only after saving a fresh run_data.json.
+    printf 'INCOMPLETE 模块 %s 尚未生成本次运行记录\n' "$m" > "$state"
+    err="${SESSION_DIR}/batch_${m}.stderr"
     local script="${REPO_ROOT}/scripts/${MODULE_SCRIPT[$m]}"
     local extra_arg=()
     [[ "$m" == "03" && -n "$power_sec" ]] && extra_arg=("$power_sec")
@@ -133,21 +141,31 @@ run_sequence() {
     echo ""
     echo ">>> [${m}] ${MODULE_TITLE[$m]} (${MODULE_SCRIPT[$m]} ${extra_arg[*]:-})"
     local rc=0
-    SESSION_ID="${SESSION_ID}" SESSION_DIR="${SESSION_DIR}" bash "$script" "${extra_arg[@]}" || rc=$?
-    if (( rc == 130 )); then
-      echo "  [中断] 模块 ${m} 中断或保护停载 (RC=130)，停止后续队列。" | tee -a "$batch_log"
-      return 130
-    elif (( rc == 0 )); then
+    SESSION_ID="${SESSION_ID}" SESSION_DIR="${SESSION_DIR}" bash "$script" "${extra_arg[@]}" 2>"$err" || rc=$?
+    if [[ -s "$err" ]]; then cat "$err" >&2; fi
+    if (( rc == 130 || rc == 129 || rc == 143 )); then
+      echo "  [中断] 模块 ${m} 中断或保护停载 (RC=$rc)，停止后续队列。" | tee -a "$batch_log"
+      if [[ -e "$state" ]]; then
+        printf 'INCOMPLETE 安全保护或人工中断 RC=%s %s\n' "$rc" "$(tail -n1 "$err")" > "$state"
+      fi
+      overall_rc=130
+      stopped_by="$m"
+    elif (( rc == 0 )) && [[ ! -e "$state" ]]; then
       printf "  [PASS] 模块 %-2s | RC=0   | %s\n" "$m" "${MODULE_TITLE[$m]}" | tee -a "$batch_log"
     else
-      printf "  [WARN] 模块 %-2s | RC=%-3d | 详见该项 summary_report.txt 及会话总结报告\n" "$m" "$rc" | tee -a "$batch_log"
+      if [[ -e "$state" ]]; then
+        printf 'ERROR 模块 %s 无本次结果 RC=%s %s\n' "$m" "$rc" "$(tail -n1 "$err")" > "$state"
+      fi
+      printf "  [WARN] 模块 %-2s | RC=%-3d | 记录异常，继续检查后续项目\n" "$m" "$rc" | tee -a "$batch_log"
       overall_rc=1
-      break
     fi
   done
 
   echo ""
-  if (( auto_pack == 1 )); then
+  if (( overall_rc == 130 )); then
+    python3 -B -m gb300.report_gen "${SESSION_DIR}" || true
+    return 130
+  elif (( auto_pack == 1 )); then
     pack_session "${SESSION_DIR}" || return 1
   else
     python3 -B -m gb300.report_gen "${SESSION_DIR}" || return 1

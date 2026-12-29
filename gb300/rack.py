@@ -94,6 +94,12 @@ def inspect_devices(run):
         else:
             run.add(HEAD, "rack_devices", ("INCOMPLETE", "缺少交换、DPU、供电逐设备实测 JSON"))
             return
+        if doc.get("rack_id") == run.site["rack_id"] and run.site["rack_id"]:
+            if (doc.get("feeds") not in (None, "OK") or doc.get("redundancy") not in (None, "N+N")
+                    or any(psu.get(k) not in (None, "OK") for psu in doc.get("psu", [])
+                           for k in ("health", "input", "sharing"))):
+                run.trip("power_supply", "供电、冗余或电源模块状态异常，见 rack_devices.json")
+                return
         counts, chips = validate_devices(doc, run.hosts, run.site)
         for key, value in (("nvswitch_trays_healthy", counts["nvlink"]), ("nvswitch_asics", chips),
                            ("oob_healthy", counts["oob"]), ("bf3_cards", counts["bf3"]),

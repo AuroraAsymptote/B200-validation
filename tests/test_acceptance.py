@@ -475,7 +475,7 @@ class Rack(unittest.TestCase):
         if args[0] == "dmesg":
             return 0, "[0] booted\n"
         if args[0] == "nvidia-imex-ctl":
-            return 0, "".join(host+" READY\n" for host in HOSTS)
+            return 0, "".join(host+" READY\n" for host in HOSTS if host != self.offline)
         if args[0] == "nvbandwidth":
             return 0, matrix(args[args.index("-t")+1:], 4, 810)
         if args[0] == "dcgmi":
@@ -574,16 +574,23 @@ class Rack(unittest.TestCase):
             runs = {mod: measure(mod) for mod in runner.MODULES}
         old = runs["02_comm_nvlink"]
 
-        def check_reports(status):
+        def check_reports(status, module_status=None):
             book, md, txt = report_gen.generate_outputs(old.session_dir)
             self.assertIn(f"**整柜自动检查总评**：**`{status}`**", md.read_text(encoding="utf-8"))
             self.assertIn(f"整柜自动总评     : {status} ", txt.read_text(encoding="utf-8"))
             with zipfile.ZipFile(book) as zf:
-                self.assertTrue(any(f"02_comm_nvlink:{status}".encode() in zf.read(name)
+                self.assertTrue(any(f"02_comm_nvlink:{module_status or status}".encode() in zf.read(name)
                                     for name in zf.namelist() if name.startswith("xl/worksheets/sheet")))
             return txt.read_text(encoding="utf-8")
 
         check_reports("PASS")
+        # A failed launch or a pending module after a trip must supersede the old PASS.
+        marker = old.session_dir / "batch_02.status"
+        marker.write_text("ERROR 调度失败 fixture", encoding="utf-8")
+        self.assertIn("调度失败 fixture", check_reports("ERROR"))
+        marker.write_text("SKIP 保护停载 fixture", encoding="utf-8")
+        self.assertIn("保护停载 fixture", check_reports("INCOMPLETE", "SKIP"))
+        marker.unlink()
         archive = old.module_report / "raw_logs_archive.tar.gz"
         original = archive.read_bytes()
         archive.unlink()
@@ -697,6 +704,42 @@ class Rack(unittest.TestCase):
             self.assertNotEqual(run.status(HOSTS[-1]),"PASS")
             self.assertEqual(run.status(HOSTS[0]),"SKIP")
 
+    def test_partial_trays_only_run_independent_workloads(self):
+        self.offline = HOSTS[-1]
+        run = self.make("05_cpu")
+        with patch.object(extras, "host_stress") as stress:
+            self.assertEqual(self.execute(run), 1)
+        self.assertCountEqual([c.args[1] for c in stress.call_args_list], HOSTS[:-1])
+        comm = self.make()
+        self.assertEqual(self.execute(comm), 1)
+        ranks = [(h, int(c[c.index("-np")+1])) for h, c in self.calls if c[0] == "mpirun"]
+        self.assertEqual({n for _, n in ranks}, {4, 8, 64})
+        self.assertEqual({h for h, n in ranks if n == 4}, set(HOSTS[:-1]))
+        self.assertTrue(any(r["item"]=="NCCL 72 卡" and r["status"]=="SKIP" and
+                            self.offline in r["detail"] for r in comm.records))
+
+    def test_storage_only_skips_the_unhealthy_device(self):
+        run = self.make("07_storage")
+        h = HOSTS[0]
+        def reply(_, args):
+            if args[0] == "ls":
+                return 0, "nvme0 nvme1 nvme2"
+            if args[:2] == ["nvme", "smart-log"]:
+                return 0, json.dumps(dict(critical_warning=int(args[2]=="/dev/nvme1"), media_errors=0))
+            if args[0] == "bash" and "current_link_speed" in " ".join(args):
+                return 0, "".join(f"nvme{i} | 32.0 GT/s PCIe | x4 | NVMe\n" for i in range(3))
+            return 0, "test"
+        self.reply = reply
+        targets = [dict(slot=f"D{i}", path=f"/mnt/{i}", device=f"/dev/nvme{i}n1") for i in range(3)]
+        with patch.object(subprocess, "Popen", self.fake_process), \
+                patch.object(disks, "inventory", return_value=targets), \
+                patch.object(extras, "fio_result", return_value=("PASS", "mock")):
+            extras.storage(run, h)
+        results = {r["item"]:r["status"] for r in run.records if r["item"].startswith("fio_")}
+        self.assertEqual(results, {"fio_D0.json":"PASS", "fio_D1.json":"SKIP", "fio_D2.json":"PASS"})
+        self.assertIn("nvme1_smart.json", run.blocker(host=h, items={"fio_D1.json"}))
+        self.assertEqual(run.status(h), "FAIL")
+
     def test_short_burn_and_stale_logs(self):
         run = self.make("04_burnin_12h",60)
         with patch.object(subprocess, "Popen", self.fake_process):
@@ -793,7 +836,7 @@ class Rack(unittest.TestCase):
                 return 0,"nvme0\n"
             return original(h,args)
         self.reply = fixture
-        for idx,want in [(1,"PASS"),(5,"PASS"),(6,"PASS"),(7,"FAIL"),(8,"INCOMPLETE")]:
+        for idx,want in [(1,"PASS"),(5,"PASS"),(6,"PASS"),(7,"FAIL"),(8,"SKIP")]:
             run = self.make(runner.MODULES[idx])
             with patch.object(subprocess,"Popen",self.fake_process):
                 modules.execute(run)
@@ -908,6 +951,13 @@ class Rack(unittest.TestCase):
         self.assertEqual(self.execute(recovery),0,[r for r in recovery.records if not r["optional"] and r["status"]!="PASS"][:2])
         self.assertEqual(len([r for r in recovery.records if r["item"]=="reboot"]),18)
         self.assertFalse(any("reboot" in c for _,c in self.calls))
+        extras.storage.reset_mock()
+        extras.network.reset_mock()
+        modules.burnin_verify.side_effect = lambda r: r.add(runner.HEAD, "GEMM", ("FAIL", "wrong result"))
+        failed = self.make("09_recovery")
+        self.assertEqual(self.execute(failed), 1)
+        self.assertEqual(extras.storage.call_count, 18)
+        extras.network.assert_called_once_with(failed)
         # Multi-tray rack with all-zero ClusterUUID must fail fabric_domain
         zero_domain = True
         bad_env = self.make("00_env")
@@ -988,6 +1038,13 @@ class Rack(unittest.TestCase):
         self.assertEqual(len([m for m in run.metrics if m["name"].startswith("concurrent_")]),72)
         self.assertEqual(sum(m["name"]=="rdma_8b_avg_lat_us" for m in run.metrics), 72)
         self.assertTrue(any(m["name"]=="negotiated_rate_gbps" and m["value"]==800.0 for m in run.metrics))
+        run.online = HOSTS[:-1]
+        self.calls.clear()
+        with patch.object(subprocess,"Popen",self.fake_process), patch("gb300.extras.time.sleep"), \
+                patch.object(extras, "network_identity", identity):
+            extras.network(run)
+        self.assertEqual({h for h,c in self.calls if Path(c[0]).name=="ib_write_bw"}, set(HOSTS[:-2]))
+        self.assertTrue(any(r["status"]=="SKIP" and HOSTS[-1] in r["detail"] for r in run.records))
 
     def test_meter_and_no_hidden_password(self):
         import threading
@@ -1022,6 +1079,9 @@ class Rack(unittest.TestCase):
         self.assertEqual(run.records[-1]["status"],"ERROR")
         self.assertEqual(json.loads((run.head/"test.json").read_text()),{})
         self.assertIn("bad",(run.head/"test.json.stderr").read_text())
+        self.assertIn("bad", run.records[-1]["detail"])
+        run.cmd(runner.HEAD, "absent.log", [str(run.head/"absent-tool")])
+        self.assertEqual(run.records[-1]["status"], "SKIP")
         # allow_skip turns exit 77 and permission denied into SKIP
         run.cmd(runner.HEAD, "skip77.log", [sys.executable, "-c",
                 "import sys;print('unsupported',file=sys.stderr);sys.exit(77)"], allow_skip=True)
@@ -1034,6 +1094,22 @@ class Rack(unittest.TestCase):
         self.assertEqual(run.archive(),130)
         self.assertTrue((run.root/"checklist_metrics.csv").exists())
         self.assertIn("[SKIP 汇总", (run.root/"summary.txt").read_text(encoding="utf-8"))
+
+    def test_joint_failure_is_local_but_alarm_cancels(self):
+        run = self.make()
+        run.online = HOSTS
+        run.abort_load("rack_burn", "worker exited")
+        run.cmd(runner.HEAD, "peer", ["unused"], supervised=True)
+        self.assertEqual(run.records[-1]["status"], "SKIP")
+        self.assertEqual(run.cmd(runner.HEAD, "next", [sys.executable, "-c", "print(1)"]), "1\n")
+        self.assertEqual(run.archive(), 1)
+        alarm = self.make("03_power", 600)
+        alarm.online = HOSTS
+        self.reply = lambda *_: (0, "Coolant | 1 | cr | 1 | high\n")
+        with patch.object(subprocess, "Popen", self.fake_process):
+            power.check_sdr(alarm, HOSTS[0], "pre")
+        self.assertTrue(alarm.cancel.is_set())
+        self.assertEqual(alarm.archive(), 130)
 
 
 if __name__ == "__main__":

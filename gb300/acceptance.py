@@ -111,7 +111,24 @@ def parse_size_bytes(text):
     return val
 
 
-def load_site(path):
+# Preflight checks the entire file. A run disables only the invalid section.
+SECTION_USERS = {"meters": ("03", "04"), "fio_dirs": ("00", "03", "04", "07", "09"),
+                 "network": ("00", "08", "09")}
+
+
+def validate_meters(site):
+    for meter in site["meters"]:
+        for k, bounds in meter.get("ranges", {}).items():
+            if len(bounds) != 2 or ck.number(bounds[0]) >= ck.number(bounds[1]):
+                raise ValueError(f"仪表安全区间无效 {k}")
+        url = urlsplit(meter["url"])
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or url.query or url.fragment or not meter.get("fields")
+                or set(meter) - {"url", "fields", "expected", "ranges", "use_auth"}):
+            raise ValueError("请使用无凭据、无查询参数的 HTTPS 传感器地址，检查 fields")
+
+
+def load_site(path, *, issues=None):
     import copy
     site = copy.deepcopy(DEFAULTS)
     default_paths = {REPO_ROOT / "configs" / "site.json", REPO_ROOT / "site.json"}
@@ -126,6 +143,9 @@ def load_site(path):
             if expected_type is float and type(value) in (int, float):
                 value = float(value)
             elif type(value) is not expected_type:
+                if issues is not None and key in SECTION_USERS:
+                    issues[key] = "配置项应为数组"
+                    continue
                 raise ValueError(f"配置项类型不符 {key}")
             if type(value) is int and not (0 if key == "imex_channel" else 1) <= value <= 2147483647:
                 raise ValueError(f"参数越界 {key}")
@@ -161,32 +181,23 @@ def load_site(path):
                        "read", "write", "randread", "randwrite", "local_triad", "c2c", "hbm_stream"}:
             raise ValueError(f"未知下限 {key}")
         site["minima"][key] = ck.number(value, positive=True)
-    for meter in site["meters"]:
-        for k, bounds in meter.get("ranges", {}).items():
-            if len(bounds) != 2 or ck.number(bounds[0]) >= ck.number(bounds[1]):
-                raise ValueError(f"仪表安全区间无效 {k}")
-        url = urlsplit(meter["url"])
-        if (url.scheme != "https" or not url.hostname or url.username is not None
-                or url.query or url.fragment or not meter.get("fields")
-                or set(meter) - {"url", "fields", "expected", "ranges", "use_auth"}):
-            raise ValueError("请使用无凭据、无查询参数的 HTTPS 传感器地址，检查 fields")
     if any(not isinstance(k, str) for k in site["switches"]):
         raise ValueError("switches 应为主机名或 IP")
     if site["nmx_url"]:
         nmx = urlsplit(site["nmx_url"])
         if nmx.scheme != "https" or not nmx.hostname or nmx.username is not None or nmx.query or nmx.fragment:
             raise ValueError("nmx_url 须为无内嵌凭据、无查询参数的 HTTPS 地址")
-    for entry in site["fio_dirs"]:
-        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not entry["path"].startswith("/"):
-            raise ValueError("fio_dirs 每项需为含绝对路径 path 的对象")
-        if type(entry.get("allow_write", False)) is not bool:
-            raise ValueError("allow_write 仅接受 JSON 布尔值")
-    if site["fio_dirs"]:
-        from gb300 import disks
-        disks.targets(site)
-    if site["network"]:
-        from gb300 import extras
-        extras.network_plan(site)
+    from gb300 import disks, extras
+    for key, check in (("meters", validate_meters), ("fio_dirs", disks.targets), ("network", extras.network_plan)):
+        if not site[key]:
+            continue
+        try:
+            check(site)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            if issues is None:
+                raise
+            issues[key] = str(exc)
+            site[key] = []
     return site
 
 
@@ -273,6 +284,7 @@ class Run:
         self.snapshot = {}
         self.lock = threading.Lock()
         self.cancel = threading.Event()
+        self.load_failed = threading.Event()
         self.env = {k: v for k, v in os.environ.items() if k not in ("REDFISH_USER", "REDFISH_PASS")}
         self.env["LC_ALL"] = "C"
         self.env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
@@ -293,8 +305,24 @@ class Run:
         return self.trays * self.gpus_per_tray
 
     def trip(self, item, reason):
-        self.add(HEAD, item, ("FAIL", reason))
         self.cancel.set()
+        self.add(HEAD, item, ("FAIL", reason))
+
+    def abort_load(self, item, reason):
+        """Stop peer jobs in this joint workload, without signalling a safety trip."""
+        self.load_failed.set()
+        self.add(HEAD, item, ("FAIL", reason))
+
+    def blocker(self, start=0, host=None, items=None):
+        """Reason the current step cannot proceed, scoped to its own prerequisites."""
+        for r in self.records[start:]:
+            if host is not None and r["host"] != host:
+                continue
+            if items is not None and r["item"] not in items:
+                continue
+            if r["status"] != "PASS" and (not r["optional"] or r["status"] in ("FAIL", "ERROR")):
+                return f"{r['host']} {r['item']} {r['status']} {r['detail']}"
+        return ""
 
     def folder(self, host):
         return self.head if host == HEAD else self.root / "raw" / host
@@ -348,6 +376,9 @@ class Run:
         """Stream stdout and stderr separately, never via a pipeline that hides exit codes."""
         if self.cancel.is_set():
             return ""
+        if supervised and self.load_failed.is_set():
+            self.add(host, file, ("SKIP", "同一联合负载的其他任务已失败"))
+            return ""
         path = self.folder(host) / file
         path.parent.mkdir(parents=True, exist_ok=True)
         err = path.with_name(path.name + ".stderr")
@@ -362,8 +393,9 @@ class Run:
                 with sp.Popen(args, stdout=out, stderr=errors, cwd=cwd, env=self.env,
                               stdin=sp.PIPE if supervised else sp.DEVNULL, start_new_session=True) as p:
                     while p.poll() is None:
-                        if self.cancel.is_set() or time.monotonic() - started > limit + 30:
-                            reason = "中断" if self.cancel.is_set() else "超时"
+                        if self.cancel.is_set() or (supervised and self.load_failed.is_set()) or time.monotonic() - started > limit + 30:
+                            reason = ("安全保护或人工中断" if self.cancel.is_set() else
+                                      "联合负载中其他任务失败" if supervised and self.load_failed.is_set() else "超时")
                             if supervised:
                                 p.stdin.close()
                                 try:
@@ -387,14 +419,15 @@ class Run:
         if reason or rc in (124, 137):
             result = ("INCOMPLETE", reason or "命令超时或被终止")
         elif rc:
-            result = ("ERROR", f"退出码 {rc}，见 {err.name}")
+            hint = err_text.splitlines()[-1][:200] if err_text else ""
+            result = ("ERROR", f"退出码 {rc} {hint}，见 {err.name}")
             if rc == 235 and file == "dcgm.log" and re.search(r"\b\d+\.\d+", raw):
                 result = ck.evaluate(check, raw)
             elif rc in (226, 205) and raw and ("diag" in file or "targeted" in file):
                 diag = ck.evaluate(check, raw)
                 if diag[0] == "FAIL":
                     result = diag
-            if (optional or allow_skip) and rc in (127, 77):
+            if rc in (127, 77):
                 hint = err_text.splitlines()[-1][:120] if err_text else "工具不可用或当前平台不支持"
                 result = ("SKIP", hint)
             elif allow_skip and re.search(
@@ -425,7 +458,8 @@ class Run:
 
     def status(self, host=None):
         return ck.worst(row["status"] for row in self.records
-                        if (host is None or row["host"] == host) and (not row["optional"] or row["status"] == "FAIL"))
+                        if (host is None or row["host"] == host)
+                        and (not row["optional"] or row["status"] in ("FAIL", "ERROR")))
 
     def archive(self):
         for h in self.hosts:
@@ -479,7 +513,7 @@ class Run:
                 print("选测检查记录", " ".join(f"{key}={opt_counts[key]}" for key in
                       ("PASS", "FAIL", "ERROR", "INCOMPLETE", "SKIP")), file=f)
             print(" ".join(f"{h}={s}" for h, s in by_host.items()), file=f)
-            print("仅为已执行项目初筛。选测明确失败同样不通过，未设下限的性能只记录。", file=f)
+            print("仅为已执行项目初筛。选测 FAIL 或 ERROR 同样不通过，未设下限的性能只记录。", file=f)
             skipped = [r for r in self.records if r["status"] == "SKIP"]
             if skipped:
                 print(f"\n[SKIP 汇总 ({len(skipped)} 项)]", file=f)
@@ -504,6 +538,7 @@ class Run:
                                                                if (self.root / "summary.csv").is_file() else b"")
         (self.module_report / "run_data.json").write_bytes((self.root / "summary.json").read_bytes())
         (self.module_report / "metrics.csv").write_bytes((self.root / "checklist_metrics.csv").read_bytes())
+        (self.session_dir / f"batch_{self.module[:2]}.status").unlink(missing_ok=True)
 
         extra_outputs = []
         try:
@@ -541,7 +576,8 @@ def main():
         seconds = args.seconds if args.seconds is not None else durations.get(args.module)
         if seconds is not None and (args.module not in durations or not 1 <= seconds <= 2147483647):
             parser.error("只有 03/04 接受正整数秒数")
-        site = load_site(Path(os.environ["ACCEPT_CONFIG"]).resolve())
+        issues = {}
+        site = load_site(Path(os.environ["ACCEPT_CONFIG"]).resolve(), issues=issues)
         hosts = hosts_from(Path(os.environ["HOSTS_FILE"]).read_text(encoding="utf-8-sig"),
                            expected_trays=site["trays"])
         run = Run(args.module, seconds, hosts, site)
@@ -553,10 +589,19 @@ def main():
         for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
             signal.signal(sig, lambda *_: run.cancel.set())
         try:
+            for key, detail in issues.items():
+                if args.module[:2] in SECTION_USERS[key]:
+                    run.add(HEAD, key, ("INCOMPLETE", f"配置无效 {detail}"))
             modules.execute(run)
         except Exception:
             run.add(HEAD, "controller", ("ERROR", traceback.format_exc()))
-        return run.archive()
+        try:
+            return run.archive()
+        except Exception:
+            if run.cancel.is_set():
+                traceback.print_exc()
+                return 130
+            raise
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"初始化或归档失败 {exc}", file=sys.stderr)
         return 2

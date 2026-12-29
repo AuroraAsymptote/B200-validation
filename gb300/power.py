@@ -66,6 +66,8 @@ def snapshot(run, h, phase):
     max_c = _cpu_temp_max_c(cpu_t)
     if max_c is not None:
         run.metric("05_power_burnin", h, "cpu", f"cpu_temp_{phase}_max_c", max_c, "C")
+        if max_c > run.site["sensor_max_c"]["cpu"]:
+            run.trip("cpu_thermal", f"{h} CPU 温度超限 {max_c} °C")
 
     check_sdr(run, h, phase)
 
@@ -76,6 +78,7 @@ def check_sdr(run, h, phase):
         alerts = [r[0].strip() for r in rows if r[2].strip().lower() in
                   ("cr", "nr", "nc", "lnc", "lcr", "lnr", "unc", "ucr", "unr")]
         if alerts:
+            run.trip("bmc_alarm", f"{h} BMC 传感器告警 {alerts}")
             return "FAIL", f"告警 {alerts}"
         if not any(r[2].strip().lower() == "ok" for r in rows):
             return "INCOMPLETE", "未识别有效 SDR"
@@ -143,8 +146,8 @@ class HostBurnCompanion:
         def invoke():
             run.cmd(h, label, command, check, self.duration + 90, supervised=True)
             row = next((r for r in run.records if r["host"] == h and r["item"] == label), None)
-            if not run.cancel.is_set() and (not row or row["status"] != "PASS"):
-                run.trip("host_load", f"{h} {label} 失败，已请求停止负载")
+            if not run.cancel.is_set() and not run.load_failed.is_set() and (not row or row["status"] != "PASS"):
+                run.abort_load("host_load", f"{h} {label} 失败，已请求停止本轮联合负载")
         self.jobs.append(self.pool.submit(invoke))
 
     def start(self, h):
@@ -196,13 +199,13 @@ class HostBurnCompanion:
         self.temp_thread.start()
         run.parallel("启动并核验 CPU/VM/逐盘只读负载", self.start)
         if any(r["item"].startswith("启动并核验") and r["status"] == "ERROR" for r in run.records):
-            run.trip("host_load", "启动失败")
+            run.abort_load("host_load", "启动失败")
         return self
 
     def __exit__(self, kind, *_):
         if self.pool:
             if kind:
-                self.run.cancel.set()
+                self.run.load_failed.set()
             self.pool.shutdown(wait=True)
             self.stop_temp.set()
             self.temp_thread.join()
@@ -515,9 +518,10 @@ def stress(run, is_power):
         missing.append(str(exc))
     if missing:
         run.add(HEAD, "load_gate", ("INCOMPLETE", f"未启动，缺少仪表或联合负载配置 {missing}"))
+        run.add(HEAD, "rack_burn", ("SKIP", "缺少前置条件 " + "、".join(missing)))
         return
     if run.status() != "PASS":
-        run.add(HEAD, "load_gate", ("INCOMPLETE", "负载前检查未通过"))
+        run.add(HEAD, "rack_burn", ("SKIP", run.blocker() or "负载前检查未通过"))
         return
     stop = threading.Event()
     workers = [threading.Thread(target=monitor_meter, args=(run, m, stop, i))
@@ -565,6 +569,7 @@ def sustained_gpu(run, h, probe=False):
         return "PASS", match[0]
     workload = ["--check-ranks"] if probe else ["--burn-seconds", str(run.seconds + 30),
                                                "--m", str(run.site["gemm_mnk"])]
+    start = len(run.records)
     run.cmd(h, "torch_probe.log" if probe else "rack_burn.log", bash(r'''
 img=$1; helper=$2; channel=$3; shift 3
 export OMP_NUM_THREADS=1 NCCL_MNNVL_ENABLE=1
@@ -577,8 +582,8 @@ exec python3 "$@"
 ''', image, helper, str(run.site["imex_channel"]), "-m", "torch.distributed.run",
           "--nnodes=18", "--nproc-per-node=4", f"--node-rank={node}", f"--master-addr={run.hosts[0]}",
           "--master-port=29500", helper, *workload), check, 240 if probe else run.seconds + 240, supervised=True)
-    if not run.cancel.is_set() and run.status(h) != "PASS":
-        run.trip("rack_burn", f"{h} 联合负载退出或校验失败")
+    if not run.cancel.is_set() and not run.load_failed.is_set() and (reason := run.blocker(start, h)):
+        run.abort_load("torch_probe" if probe else "rack_burn", f"联合任务停止，{reason}")
 
 
 def _stress(run, is_power):
@@ -587,11 +592,13 @@ def _stress(run, is_power):
     if is_power:
         with Watch(run, "targeted_dmon.log", 11400) as ready:
             if not ready:
-                run.add(HEAD, "targeted_power", ("SKIP", "遥测未就绪"))
+                run.add(HEAD, "targeted_power、power_pulse、rack_burn", ("SKIP", "遥测未就绪"))
                 return
             run.parallel("各托盘 targeted_power", lambda h: diag(run, h, "targeted_power", "power_targeted.json"))
             if run.status() == "PASS":
                 mndiag(run, "mnubergemm", "power_pulse", "mnubergemm.time_to_run=120", 120)
+            else:
+                run.add(HEAD, "power_pulse", ("SKIP", "功率诊断未通过 " + run.blocker()))
         for h in run.online:
             run.add(h, "targeted_dmon.log", ck.evaluate(
                 lambda p: ck.dmon(p, 1, run.site, False, gpus_per_tray=g_cnt),
@@ -599,6 +606,7 @@ def _stress(run, is_power):
             _record_dmon_metrics(run, h, "targeted_dmon.log", "targeted")
     label = "power_dmon.log" if is_power else "burnin_dmon.log"
     if run.status() != "PASS":
+        run.add(HEAD, "rack_burn", ("SKIP", "功率或监测前置检查未通过 " + run.blocker()))
         return
     start = end = 0
     with Watch(run, label, run.seconds+600) as ready:
@@ -609,8 +617,8 @@ def _stress(run, is_power):
             start = time.monotonic()
             run.parallel("72 卡固定负载 FP8/BF16 GEMM 和带校验的 AllReduce", lambda h: sustained_gpu(run, h))
             end = time.monotonic()
-            if len(companion.jobs) != 4 * run.trays or any(j.done() for j in companion.jobs):
-                run.trip("host_load", "CPU/VM 和逐盘联合任务未覆盖整个 GPU 负载")
+            if not run.cancel.is_set() and (len(companion.jobs) != 4 * run.trays or any(j.done() for j in companion.jobs)):
+                run.abort_load("host_load", "CPU/VM 和逐盘联合任务未覆盖整个 GPU 负载")
     required = run.site["power_min_seconds" if is_power else "burnin_min_seconds"]
     run.add(HEAD, "duration", ("PASS" if run.seconds >= required else "INCOMPLETE",
                               f"请求 {run.seconds} 秒，要求至少 {required} 秒"))

@@ -140,6 +140,18 @@ fi
 ''', run.hpc, himg, str(run.root), "1" if multi else "0", str(run.site["imex_channel"]), run.user, *c_args)
 
 
+def group_ready(run, item, hosts=None, reason=""):
+    missing = [h for h in (hosts or run.hosts) if h not in run.online]
+    if missing:
+        reason = "以下托盘未就绪 " + "、".join(missing)
+    elif not reason:
+        reason = run.blocker(host=HEAD, items={"driver"})
+    if reason:
+        run.add(HEAD, item, ("SKIP", reason))
+        return False
+    return not run.cancel.is_set()
+
+
 def execute(run):
     module = run.module[:2]
     g_cnt = run.gpus_per_tray
@@ -168,7 +180,13 @@ def execute(run):
                     run.metric("03_gpu_health", h, f"GPU{row[0]}", "gpu_uuid", row[1])
                     run.metric("03_gpu_health", h, f"GPU{row[0]}", "visible_mem_mib", row[3], "MiB")
     run.parallel("核对托盘身份与设备清单", identify, run.hosts)
-    run.online = [h for h in run.hosts if h in boot]
+    reachable = [h for h in run.hosts if h in boot]
+    run.online = reachable
+    for h in run.hosts:
+        if h not in boot:
+            run.add(h, "load", ("SKIP", "未取得有效启动 ID，检查 SSH 与 boot_pre.log"))
+        elif list(boot.values()).count(boot[h]) != 1:
+            run.add(h, "identity", ("FAIL", "启动 ID 重复，不能确认物理托盘"))
     complete = len(set(boot.values())) == run.trays
     if not complete:
         run.add(HEAD, "hosts", ("INCOMPLETE", "有托盘离线、身份重复或系统启动 ID 无法读取"))
@@ -178,33 +196,53 @@ def execute(run):
         rows = [row for group in devices.values() for row in group]
         if len(rows) != run.total_gpus or len({row[1] for row in rows if len(row) == 6}) != run.total_gpus:
             run.add(HEAD, "gpu_count", ("INCOMPLETE", f"未取得 {run.total_gpus} 个唯一 GPU UUID"))
-        elif len({row[4] for row in rows}) != 1:
+            ids = [row[1] for row in rows if len(row) == 6]
+            for h, cards in devices.items():
+                if any(len(row) == 6 and ids.count(row[1]) > 1 for row in cards):
+                    run.add(h, "identity", ("FAIL", "GPU UUID 在机柜内重复"))
+        if len({row[4] for row in rows if len(row) == 6}) > 1:
             run.add(HEAD, "driver", ("FAIL", "托盘间驱动不一致"))
     if module not in ("00", "09") and run.baseline:
         for h in run.online:
             old = run.baseline["snapshot"].get(h, {})
-            if any(old.get(key) != val for key, val in run.snapshot[h].items()):
+            if any(old.get(key) and old[key] != val for key, val in run.snapshot[h].items()):
                 run.add(h, "baseline", ("FAIL", "启动 ID 或 GPU UUID 已变化，请重做 00"))
-    if module not in ("00", "09") and run.status() != "PASS":
-        run.add(HEAD, "load", ("SKIP", "托盘或硬件身份未通过，停止加载"))
+
+    def select_ready(items=None):
+        if run.cancel.is_set():
+            return False
+        if module in ("03", "04"):
+            if reason := run.blocker():
+                run.add(HEAD, "load", ("SKIP", reason))
+                for h in run.online:
+                    run.add(h, "load", ("SKIP", "整柜未启动负载 " + reason))
+                return False
+            return True
+        # Local workloads can still run on the other identified trays. Never
+        # renumber ranks or change the original host list for collective jobs.
+        ready = []
         for h in run.online:
-            run.add(h, "load", ("SKIP", "整柜未启动负载"))
-        return
+            reason = run.blocker(host=h, items=items)
+            if reason:
+                run.add(h, "load", ("SKIP", reason))
+            else:
+                ready.append(h)
+        run.online = ready
+        return bool(ready)
+
     try:
         if module in ("00", "09"):
             extras.environment(run, recovery=module == "09")
+        elif not select_ready():
+            return
         elif module in ("01", "02", "03", "04"):
             run.parallel("检查所有 GPU 计算进程", lambda h: run.cmd(
                 h, "pre_procs.log", ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory",
                                      "--format=csv,noheader,nounits"], ck.idle))
-            if run.status() != "PASS":
-                run.add(HEAD, "load", ("SKIP", "身份、配置或空闲检查未通过，整柜不发起负载"))
-                for h in run.online:
-                    run.add(h, "load", ("SKIP", "整柜未启动负载"))
+            if not select_ready():
                 return
             run.parallel("收集测前基线", lambda h: snapshot(run, h, "pre"))
-            if run.status() != "PASS":
-                run.add(HEAD, "load", ("SKIP", "测前基线异常，未加载"))
+            if not select_ready({"gpu_pre.xml", "gpu_xml_identity", "nvlink_pre.log", "收集测前基线"}):
                 return
             if module == "01":
                 gpu(run)
@@ -216,10 +254,13 @@ def execute(run):
             if module == "04":
                 if not run.cancel.is_set() and run.status() == "PASS":
                     burnin_verify(run)
+                else:
+                    run.add(HEAD, "burnin_verify", ("SKIP", "长稳未完整通过 " + run.blocker()))
                 run.parallel("收集 NVDebug", lambda h: debug(run, h))
         else:
             extras.execute(run, module)
     finally:
+        run.online = reachable
         run.parallel("检查托盘是否失联或重启", lambda h: run.cmd(
             h, "boot_post.log", BOOT, lambda t: ck.verdict(t.strip() == boot[h], "启动 ID 复核")))
 
@@ -416,8 +457,6 @@ def burnin_verify(run):
     """Post-burn or post-reboot GEMM check and NCCL allreduce/alltoall."""
     himg = _cfg_img(run, "hpc_image", "GB300_HPC_IMAGE")
     run.parallel("逐卡 GEMM 正确性复验", lambda h: gemm(run, h, "check", {}))
-    if run.status() != "PASS":
-        return
     checked_ops = 0
     for op in ("allreduce", "alltoall"):
         nccl_args = mpi(run, "microbenchmarks/nccl_tests.sh",
@@ -605,16 +644,15 @@ def launch_check(run):
         with open(BOOT[-1], encoding="utf-8") as f:
             if f.read().strip() != run.snapshot[run.hosts[0]]["boot"]:
                 run.add(HEAD, "controller", ("FAIL", "请在清单第一台托盘 T01 执行"))
+                run.add(HEAD, "MPI、DCGM、torchrun 启动验证", ("SKIP", "当前主控不是 T01"))
                 return
     def verify(text):
         mapping = rank_proof(text, run, n)
         return "PASS", f"已核对 {len(mapping)} 个 MPI 进程的托盘和 GPU UUID"
     run.cmd(HEAD, "mpi_ranks.log", _hpc_wrap(run, mpi(run, "", [], n), n), verify, 240)
-    if run.status() == "PASS":
-        mndiag(run, "mnnvbandwidth", "dcgm_launch",
-               "mnnvbandwidth.targetNumPairs=72;mnnvbandwidth.bufferSize=8;mnnvbandwidth.testSamples=1", 300)
-    if run.status() == "PASS":
-        run.parallel("72 卡 torchrun / AllReduce 启动验证", lambda h: power.sustained_gpu(run, h, probe=True))
+    mndiag(run, "mnnvbandwidth", "dcgm_launch",
+           "mnnvbandwidth.targetNumPairs=72;mnnvbandwidth.bufferSize=8;mnnvbandwidth.testSamples=1", 300)
+    run.parallel("72 卡 torchrun / AllReduce 启动验证", lambda h: power.sustained_gpu(run, h, probe=True))
 
 
 def gemm(run, h, mode, values):
@@ -943,6 +981,7 @@ fi
         affinity = gpu_affinity(run.cmd(h, "c2c_topology.log", ["nvidia-smi", "topo", "-m"]))
         if affinity != {0: 0, 1: 0, 2: 1, 3: 1}:
             run.add(h, "c2c_affinity", ("INCOMPLETE", f"与 MPI 绑核布局不符 {affinity}"))
+            run.add(h, "C2C", ("SKIP", "GPU 与 CPU 亲和性未确认"))
             return
         paired_c2c(run, h, affinity)
         raw = run.cmd(h, "C2C.json", _nvbw_cmd(run, ["-t", *C2C]),
@@ -992,6 +1031,9 @@ fi
         if len(tray_hpl) == run.trays:
             spread(run, "HPL_MxP_Tray", tray_hpl, run.trays, run.site["median_ratio_gpu"])
 
+    if not group_ready(run, "整柜 HPL-MxP"):
+        run.parallel("DCGM Level 4", lambda h: diag(run, h, "4", "gpu_diag_r4.json"))
+        return
     run.log("整柜 HPL-MxP")
     def hpl(t, tag_suffix=""):
         hpl_proof(t, run, fp8=bool(tag_suffix))
@@ -1072,7 +1114,9 @@ def score_collective(text, n, op, size, run=None, host=HEAD, scaleout=False):
 
 def comm(run):
     g_cnt = run.gpus_per_tray
-    run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"], lambda t: ck.imex(t, run.hosts))
+    start = len(run.records)
+    imex = run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"], lambda t: ck.imex(t, run.hosts))
+    imex_error = run.blocker(start)
 
     tray_p2p_means = {}
     def run_p2p(h):
@@ -1098,8 +1142,10 @@ def comm(run):
                    min(tray_p2p_means.values()), "GB/s",
                    note=f"trays={len(tray_p2p_means)} max={max(tray_p2p_means.values())}")
 
-    mndiag(run, "mnnvbandwidth", "comm_mndiag_mnnvbandwidth", "mnnvbandwidth.targetNumPairs=-1", 3600)
-    if run.site["pair_debug"]:
+    full = group_ready(run, "MNNVBandwidth", reason=imex_error)
+    if full:
+        mndiag(run, "mnnvbandwidth", "comm_mndiag_mnnvbandwidth", "mnnvbandwidth.targetNumPairs=-1", 3600)
+    if full and run.site["pair_debug"]:
         mndiag(run, "mnnvbandwidth", "pair_debug",
                "mnnvbandwidth.gpuPairs=all;mnnvbandwidth.time_to_run=43200", 43200)
 
@@ -1110,6 +1156,13 @@ def comm(run):
     core_ops_ok = set()
     nccl_ver_seen = []
     for n in scales:
+        if n > g_cnt:
+            hosts = run.hosts[:n//g_cnt]
+            reason = imex_error
+            if reason and imex and n < run.total_gpus and ck.imex(imex, hosts)[0] == "PASS":
+                reason = ""
+            if not group_ready(run, f"NCCL {n} 卡", hosts, reason):
+                continue
         for op in ("allreduce", "allgather", "reduce_scatter", "alltoall"):
             # nccl_tests.sh must NOT pass --gpu-affinity; pass -x NCCL_NVLS_ENABLE=1 for NVSwitch SHARP
             args = mpi(run, "microbenchmarks/nccl_tests.sh", ["--op", op,
@@ -1146,6 +1199,9 @@ def comm(run):
             else:
                 run.log(f"{n} 卡 NCCL {op}")
                 launch(HEAD)
+    if not full:
+        group_ready(run, "整柜 Broadcast、Reduce、NVSHMEM、NVLoom", reason=imex_error)
+        return
     for extra_op in ("broadcast", "reduce"):
         ex_args = mpi(run, "microbenchmarks/nccl_tests.sh", ["--op", extra_op,
                       "--test-params", f"-b 8 -e {max_size_str} -f 2 -g 1 -c 1"],

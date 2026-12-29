@@ -109,9 +109,9 @@ def collect_session_runs(session_dir: Path, *, check_baseline_only=False):
         for key, data in list(runs_by_mod.items()):
             if key == "00_env":
                 continue
-            if data.get("baseline_run") != baseline.get("run") or any(
+            if data.get("baseline_run") != baseline.get("run") or (data.get("status", "PASS") == "PASS" and any(
                     row.get("uuids") and row["uuids"] != baseline["snapshot"].get(h, {}).get("uuids")
-                    for h, row in data.get("snapshot", {}).items()):
+                    for h, row in data.get("snapshot", {}).items())):
                 del runs_by_mod[key]
         burn, recovery = runs_by_mod.get("04_burnin_12h"), runs_by_mod.get("09_recovery")
         if recovery and burn and recovery["started"] < burn["finished"]:
@@ -127,6 +127,22 @@ def collect_session_runs(session_dir: Path, *, check_baseline_only=False):
                 counts = doc.setdefault("counts", {})
                 counts["INCOMPLETE"] = counts.get("INCOMPLETE", 0) + 1
         doc["_source_dir"] = path.parent.name
+    # A launcher error or a safety stop may leave no new run_data.json.
+    # Do not reuse a previous success for that attempt.
+    for mod in specs.MODULE_META:
+        marker = session_dir / f"batch_{mod[:2]}.status"
+        if not marker.is_file() or not (line := marker.read_text(encoding="utf-8", errors="replace").strip()):
+            continue
+        status, _, reason = line.partition(" ")
+        doc = runs_by_mod.get(mod)
+        if check_baseline_only:
+            if doc:
+                doc["status"] = status
+            continue
+        runs_by_mod[mod] = dict(module=mod, scope="rack", status=status, trays={}, site={},
+                                _source_dir=marker.name, _not_run=True, counts={status: 1},
+                                results=[dict(host="mut_headnode", item="批次调度", status=status,
+                                              detail=reason, optional=False)])
     return runs_by_mod
 
 

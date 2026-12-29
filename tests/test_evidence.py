@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -47,8 +48,47 @@ class Evidence(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.run = Mock(site=copy.deepcopy(runner.DEFAULTS), rack=True, head=self.tmp, seconds=1,
-                        cancel=threading.Event(), gpus_per_tray=4, snapshot={})
+                        cancel=threading.Event(), gpus_per_tray=4, snapshot={}, records=[],
+                        online=HOSTS, load_failed=threading.Event())
         self.run.trip.side_effect = lambda *_: self.run.cancel.set()
+        self.run.abort_load.side_effect = lambda *_: self.run.load_failed.set()
+        self.run.blocker.return_value = ""
+
+    @unittest.skipUnless(os.name == "posix", "需要 Bash")
+    def test_batch_continues_reports_and_stops_on_protection(self):
+        scripts = self.tmp / "scripts"
+        scripts.mkdir()
+        shutil.copy(specs.REPO_ROOT / "run_gb300.sh", self.tmp)
+        shutil.copy(specs.REPO_ROOT / "scripts/common.sh", scripts)
+        for script in specs.REPO_ROOT.glob("scripts/[0-9][0-9]_*.sh"):
+            (scripts / script.name).write_text(r'''
+m=$(basename "$0" | cut -c1-2)
+echo "$m" >> "$SESSION_DIR/started.txt"
+case "$m" in
+  01) echo "fixture dependency unavailable" >&2; exit 2 ;;
+  02) exit 1 ;;
+  06) if [[ "$STOP" == yes ]]; then exit 130; fi ;;
+esac
+exit 0
+''')
+        reports = self.tmp / "reports"
+        for stop, rc in (("no", 1), ("yes", 130)):
+            target = reports / ("session_" + stop)
+            env = dict(os.environ, REPORT_DIR=str(reports), SESSION_DIR=str(target),
+                       SESSION_ID=stop, PYTHONPATH=str(specs.REPO_ROOT), STOP=stop)
+            result = subprocess.run(["bash", "run_gb300.sh", "--full"], cwd=self.tmp,
+                                    env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, rc, result.stderr)
+            order = "00 01 02 05 06" + (" 07 08 03 04" if rc == 1 else "")
+            self.assertEqual((target / "started.txt").read_text().split(), order.split())
+            for ext in ("txt", "md"):
+                report = next(target.glob("*验收总结报告*." + ext)).read_text()
+                self.assertIn("fixture dependency unavailable", report)
+                self.assertIn("RC=1", report)
+                if rc == 130:
+                    self.assertIn("SKIP", report)
+                    self.assertIn("未启动 04", report)
+            self.assertEqual(bool(list(reports.glob(f"*_{stop}.tar.gz"))), rc == 1)
 
     def test_one_missing_or_duplicate_core(self):
         topology = {n: (list(range(n*72, n*72+72)), 460) for n in range(2)}
@@ -59,6 +99,39 @@ class Evidence(unittest.TestCase):
             state = extras.core_results(self.run,"t",topology,prefix+rows(subset,30),{})
             self.assertEqual(state[0],"INCOMPLETE")
         self.assertEqual(extras.core_results(self.run,"t",topology,prefix+rows(range(144),30),{})[0],"PASS")
+
+    def test_bad_sections_are_disabled_only_for_runtime(self):
+        path = self.tmp / "site.json"
+        path.write_text(json.dumps(dict(meters=[dict(url="https://u:secret@bad", fields={"a":"b"})],
+                                        network=[dict(kind="tcp")], fio_dirs=[dict(slot="D0")])))
+        with self.assertRaises(ValueError):
+            runner.load_site(path)
+        issues = {}
+        site = runner.load_site(path, issues=issues)
+        self.assertEqual(set(issues), {"meters", "network", "fio_dirs"})
+        self.assertTrue(all(site[key] == [] for key in issues))
+        self.assertNotIn("secret", str((site, issues)))
+
+    @unittest.skipUnless(os.name == "posix", "需要 Bash")
+    def test_missing_fio_directory_reports_which_slot_was_skipped(self):
+        for script in (disks.READ, disks.WRITE, disks.BURN):
+            result = subprocess.run(modules.bash(script, str(self.tmp / "missing"), "/dev/nvme0n1", "D0"),
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 77)
+            self.assertIn("D0", result.stderr)
+            self.assertIn("测试目录", result.stderr)
+
+    def test_feed_alarm_stops_while_missing_evidence_does_not(self):
+        run = self.run
+        run.site, doc = rack_observations()
+        run.site["rack_probe"] = "/probe"
+        run.cmd.return_value = "{}"
+        rack.inspect_devices(run)
+        self.assertFalse(run.cancel.is_set())
+        doc["feeds"] = "FAULT"
+        run.cmd.return_value = json.dumps(doc)
+        rack.inspect_devices(run)
+        self.assertTrue(run.cancel.is_set())
 
     def test_coverage_lists_specific_gpu_and_core(self):
         def record(entity, name):
@@ -92,9 +165,10 @@ class Evidence(unittest.TestCase):
                         msg.replace("ranks=72","ranks=68")):
                 self.assertNotEqual(score(bad)[0],"PASS")
             self.assertEqual(score(msg+"\n"+msg.splitlines()[-1].replace("wrong=0", "wrong=2"))[0], "FAIL")
-        run.status.return_value = "ERROR"
+        run.blocker.return_value = "torchrun failed"
         power.sustained_gpu(run,HOSTS[0])
-        self.assertTrue(run.cancel.is_set())
+        self.assertTrue(run.load_failed.is_set())
+        self.assertFalse(run.cancel.is_set())
 
     def test_full_load_supervises_all_disks_and_host(self):
         self.run.site.update(fio_dirs=drives())

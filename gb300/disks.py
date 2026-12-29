@@ -54,7 +54,8 @@ def inventory(run, host, raw):
 GUARD = r'''
 set -euo pipefail
 base=$1; expected=$2; slot=$3
-[[ -d "$base" && "$(realpath -e -- "$base")" == "$base" ]] || exit 31
+skip_fio() { echo "$slot $base ($expected) $1" >&2; exit 77; }
+[[ -d "$base" && "$(realpath -e -- "$base")" == "$base" ]] || skip_fio "测试目录不存在或路径不符"
 cd -- "$base"
 disk_of() {
     local src
@@ -62,17 +63,17 @@ disk_of() {
     [[ -b "$src" ]] || return 1
     lsblk -srnpo NAME,TYPE "$src" | awk '$2=="disk" {print $1}' | sort -u
 }
-[[ "$(disk_of .)" == "$expected" ]] || exit 32
-root_disk=$(disk_of /)
-[[ "$root_disk" =~ ^/dev/nvme[0-9]+n[0-9]+$ ]] || exit 33
+[[ "$(disk_of .)" == "$expected" ]] || skip_fio "挂载与指定设备不符"
+root_disk=$(disk_of /) || skip_fio "无法确认系统盘"
+[[ "$root_disk" =~ ^/dev/nvme[0-9]+n[0-9]+$ ]] || skip_fio "系统盘不是单个 NVMe 设备"
 if [[ "$slot" == D2 ]]; then
-    [[ "$root_disk" == "$expected" ]] || exit 34
+    [[ "$root_disk" == "$expected" ]] || skip_fio "D2 与系统盘不符"
 else
-    [[ "$root_disk" != "$expected" ]] || exit 35
+    [[ "$root_disk" != "$expected" ]] || skip_fio "数据盘与系统盘重合"
 fi
-[[ -f probe.bin && ! -L probe.bin && -r probe.bin ]] || exit 36
-[[ "$(stat -c %s probe.bin)" -ge 4294967296 && "$(disk_of probe.bin)" == "$expected" ]] || exit 37
-(( $(stat -c %b probe.bin) * 512 >= 4294967296 )) || exit 37
+[[ -f probe.bin && ! -L probe.bin && -r probe.bin ]] || skip_fio "缺少可读的非链接文件 probe.bin"
+[[ "$(disk_of probe.bin)" == "$expected" ]] || skip_fio "probe.bin 所在设备不符"
+(( $(stat -c %s probe.bin) >= 4294967296 && $(stat -c %b probe.bin) * 512 >= 4294967296 )) || skip_fio "probe.bin 不足 4 GiB 或存在空洞"
 # Linux counts completed reads in 512-byte sectors. Preallocation alone can return zeros.
 sectors="/sys/class/block/${expected##*/}/stat"
 read -r _ _ before _ < "$sectors"
@@ -92,8 +93,8 @@ check_read
 '''
 
 WRITE = GUARD + r'''
-[[ "$slot" == D0 || "$slot" == D1 ]] || exit 38
-[[ $(df -PB1 . | awk 'NR==2 {print $4}') -ge 8589934592 ]] || exit 39
+[[ "$slot" == D0 || "$slot" == D1 ]] || skip_fio "仅允许写入 D0 或 D1"
+[[ $(df -PB1 . | awk 'NR==2 {print $4}') -ge 8589934592 ]] || skip_fio "写入测试需要 8 GiB 可用空间"
 dir=$(mktemp -d ./gb300.XXXXXXXX)
 trap 'rm -f -- "$dir/probe"; rmdir -- "$dir"' EXIT
 fio --output-format=json --filename="$dir/probe" --ioengine=libaio --direct=1 \

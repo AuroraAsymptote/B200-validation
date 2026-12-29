@@ -296,28 +296,31 @@ done
                    or run.site["manual_evidence"][k].strip().lower() in ("", "n/a", "todo", "待填", "none")]
         run.add(HEAD, "physical_evidence", ("INCOMPLETE" if missing else "PASS",
                                             f"现场人工凭证编号缺失 {missing}，签收前须复核原件"))
-    if not recovery and run.status() == "PASS":
+    if not recovery:
         from gb300 import modules
+        required = {"hosts", "identity", "gpu_count", "driver", "inventory.csv", "fabric.xml",
+                    "fabric_identity", "fabric_domain", "links.log", "imex_nodes.log", "services.log",
+                    "环境及 Fabric 巡检", "bmc_sdr_pre.log", "idle.log"}
         run.parallel("确认空闲后进行多机启动验证", lambda h: run.cmd(h, "idle.log",
                      ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], ck.idle))
-        if run.status() == "PASS":
+        if modules.group_ready(run, "MPI、DCGM、torchrun 启动验证", reason=run.blocker(items=required)):
             modules.launch_check(run)
     if recovery:
         baseline = run.baseline
         if not baseline:
-            run.add(HEAD, "baseline", ("INCOMPLETE", "先运行 00 保存重启前基线"))
+            run.add(HEAD, "恢复复测", ("SKIP", "先运行 00 保存重启前基线"))
             return
         prior = run.site["baseline"]
         selected = run.session_dir / baseline["_source_dir"] / "run_data.json"
         if (prior and Path(prior).resolve() != selected.resolve()) or baseline.get("session_id") != run.session_id:
-            run.add(HEAD, "baseline", ("INCOMPLETE", "恢复必须使用本会话最后一次 00 基线"))
+            run.add(HEAD, "恢复复测", ("SKIP", "恢复必须使用本会话最后一次 00 基线"))
             return
         if set(baseline["snapshot"]) != set(run.hosts):
-            run.add(HEAD, "baseline", ("INCOMPLETE", "基线托盘与本次清单不匹配"))
+            run.add(HEAD, "恢复复测", ("SKIP", "基线托盘与本次清单不匹配"))
             return
         if (baseline.get("module") != "00_env" or baseline.get("status") != "PASS"
                          or baseline.get("site", {}).get("rack_id") != run.site["rack_id"]):
-            run.add(HEAD, "baseline", ("INCOMPLETE", "需要同柜通过的 00 原始基线"))
+            run.add(HEAD, "恢复复测", ("SKIP", "需要同柜通过的 00 原始基线"))
             return
         recovered_trays = 0
         for host, now in run.snapshot.items():
@@ -332,16 +335,18 @@ done
             run.add(host, "device_recovery", ck.verdict(not changed, f"重启前后设备或固件变化 {changed}"))
             if rb_ok and gpu_ok and not changed:
                 recovered_trays += 1
-        if run.status() == "PASS":
-            from gb300 import modules
-            run.parallel("恢复后确认空闲", lambda h: run.cmd(h, "idle.log",
-                         ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], ck.idle))
-            if run.status() == "PASS":
-                modules.burnin_verify(run)
-                if run.status() == "PASS":
-                    run.parallel("恢复后 NVMe 只读复验", lambda h: storage(run, h, recovery=True))
-                if run.status() == "PASS":
-                    network(run)
+        if run.status() != "PASS":
+            run.add(HEAD, "恢复复测", ("SKIP", "重启或硬件身份未确认 " + run.blocker()))
+            return
+        from gb300 import modules
+        run.parallel("恢复后确认空闲", lambda h: run.cmd(h, "idle.log",
+                     ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], ck.idle))
+        if reason := run.blocker():
+            run.add(HEAD, "恢复复测", ("SKIP", "设备未空闲 " + reason))
+            return
+        modules.burnin_verify(run)
+        run.parallel("恢复后 NVMe 只读复验", lambda h: storage(run, h, recovery=True))
+        network(run)
         if run.status() == "PASS":
             run.metric("05_power_burnin", HEAD, "rack", "recovered_compute_trays", recovered_trays)
 
@@ -422,6 +427,7 @@ def host_stress(run, h, cpu, values, fma_values=None):
         run.metric("09_cpu_memory", h, f"CPU{node}", "node_memory_gib", size, "GiB")
     run.add(h, "numa", ck.verdict(ok, f"CPU NUMA 逐路核数/可见 GiB {[(i,len(v[0]),v[1]) for i,v in nodes.items()]}"))
     if not ok or run.status(h) in ("FAIL", "ERROR", "INCOMPLETE"):
+        run.add(h, "CPU 压测" if cpu else "内存压测", ("SKIP", run.blocker(host=h)))
         return
     edac_pre = run.cmd(h, "edac_pre.log", bash('''
 shopt -s nullglob
@@ -585,6 +591,7 @@ def fio_result(t, minima, allow_write=True, run=None, host="", label="storage"):
 
 def storage(run, h, recovery=False):
     from gb300.modules import bash
+    start = len(run.records)
     raw = run.cmd(h, "nvme.json", ["nvme", "list", "-o", "json"], allow_skip=True)
     targets = disks.inventory(run, h, raw)
     devices = run.cmd(h, "controllers.log", ["ls", "-1", "/sys/class/nvme"], allow_skip=True).split()
@@ -630,15 +637,22 @@ done
         run.cmd(h, dev+"_smart.json", ["nvme", "smart-log", "/dev/"+dev, "-o", "json"],
                 lambda t, d=dev: smart(t, d), allow_skip=True)
 
-    if run.status(h) != "PASS":
-        run.add(h, "fio_gate", ("INCOMPLETE", "设备、SMART 或 PCIe 前置核验未通过"))
+    if not targets:
+        run.add(h, "fio", ("SKIP", run.blocker(start, h) or "盘位、固件或容量未核实"))
         return
     for entry in targets:
         path, slot, device = (entry[k] for k in ("path", "slot", "device"))
+        controller = re.match(r"/dev/(nvme\d+)", device)[1]
+        reason = run.blocker(start, h, {controller + "_smart.json"})
+        if controller not in good or controller not in controllers or reason:
+            run.add(h, f"fio_{slot}.json", ("SKIP", reason or f"{controller} 未确认 PCIe Gen5 x4 或控制器身份"))
+            continue
         write = not recovery and entry.get("allow_write") is True
         minima = dict(run.site["minima"])
         minima.setdefault("read", 4.8e9 if slot == "D2" else 5.2e9)
-        run.cmd(h, f"mount_{slot}.log", ["findmnt", "-T", path])
+        if not run.cmd(h, f"mount_{slot}.log", ["findmnt", "-T", path]):
+            run.add(h, f"fio_{slot}.json", ("SKIP", f"无法确认挂载点 {path}"))
+            continue
         run.cmd(h, f"fio_{slot}.json", bash(disks.WRITE if write else disks.READ, path, device, slot),
                 lambda t: fio_result(t, minima, write, run, h, device), 1800)
 
@@ -737,12 +751,10 @@ def network(run):
     try:
         expected = network_plan(run.site)
     except (KeyError, TypeError, ValueError) as exc:
-        run.add(HEAD, "traffic", ("INCOMPLETE", str(exc)))
+        run.add(HEAD, "traffic", ("SKIP", str(exc)))
         return
+    start = len(run.records)
     run.parallel("核对端口、IP、GPU 到 NIC 亲和性", lambda h: network_identity(run, h))
-    if not all(len(run.snapshot.get(h, {}).get("port_map", {})) == 6 and run.status(h) == "PASS" for h in run.hosts):
-        run.add(HEAD, "traffic", ("INCOMPLETE", "端口身份未核对，未发起网络负载"))
-        return
     def links(h):
         run.cmd(h, "net.log", ["ip", "-s", "link"], allow_skip=True)
         run.cmd(h, "nic_pci.log", ["lspci", "-nn"], allow_skip=True)
@@ -751,8 +763,19 @@ def network(run):
         initial = _ib_port_counters(run, h, "pre")
         run.add(h, "link_pre", ck.ib_counters_delta(initial, initial, expected)[0])
     run.parallel("网卡及链路清点", links)
-    if run.status() != "PASS":
-        run.add(HEAD, "traffic", ("INCOMPLETE", "未完成链路清点"))
+    paired = []
+    for left, right in zip(run.hosts[::2], run.hosts[1::2]):
+        pair = (left, right)
+        for h in pair:
+            reason = run.blocker(start, h)
+            if reason or h not in run.online or len(run.snapshot.get(h, {}).get("port_map", {})) != 6:
+                run.add(HEAD, f"外部网络 {left} ↔ {right}", ("SKIP", reason or f"{h} 离线或端口身份未确认"))
+                break
+        else:
+            paired.extend(pair)
+    if run.site.get("scaleout_nccl") and len(paired) != run.trays:
+        run.add(HEAD, "scaleout_nccl", ("SKIP", "72 卡外部网络要求 9 对托盘全部就绪"))
+    if not paired:
         return
     for i, rail in enumerate(run.site["network"]):
         kind = rail["kind"]
@@ -768,7 +791,7 @@ def network(run):
             run.cmd(h, f"net_{i}_ping.log", p_args,
                     lambda t: ck.verdict(" 0% packet loss" in t, f"对端 {ips[peer]} 连通性校验"),
                     20, optional=True, allow_skip=True)
-        run.parallel(f"{kind} 网络 {i} 对端连通性预检", ping_peer)
+        run.parallel(f"{kind} 网络 {i} 对端连通性预检", ping_peer, paired)
         for direction in (0, 1):
             def pair(h, i=i, rail=rail, kind=kind, ips=ips, is_v6=is_v6, direction=direction):
                 idx = run.hosts.index(h)
@@ -802,7 +825,7 @@ def network(run):
                     return ck.threshold(value, rail.get("min_gbps", 720 if kind == "rdma" else 180), "Gb/s")
                 run.cmd(h, f"{kind}_{i}_{'server' if server else 'client'}.log", args, score, 90,
                         allow_skip=True)
-            run.parallel(f"{kind} 网络 {i} 方向 {direction}", pair)
+            run.parallel(f"{kind} 网络 {i} 方向 {direction}", pair, paired)
             if kind == "rdma":
                 def lat_pair(h, i=i, rail=rail, ips=ips):
                     idx = run.hosts.index(h)
@@ -830,7 +853,7 @@ def network(run):
                         return ("PASS" if st["avg_us"] <= rail.get("max_lat_us", 10) else "FAIL"), f"8B avg={st['avg_us']:.2f}μs P99={st['p99_us']:.2f}μs"
                     run.cmd(h, f"rdma_{i}_lat_{'server' if server else 'client'}.log", args,
                             ck.collected if server else score_lat, 60)
-                run.parallel(f"rdma 网络 {i} 8B 读延迟方向 {direction}", lat_pair)
+                run.parallel(f"rdma 网络 {i} 8B 读延迟方向 {direction}", lat_pair, paired)
     from gb300.modules import bash
     for kind in ("rdma", "tcp"):
         group = [(i, r) for i, r in enumerate(run.site["network"]) if r["kind"] == kind]
@@ -880,10 +903,10 @@ def network(run):
                                       f"合计 {total:.2f}/{floor:.2f} Gb/s，低速轨 {slow}")
 
                 run.cmd(h, f"{kind}_concurrent_{direction}.log", bash(script), score_conc, 120)
-            run.parallel(f"{kind} 多轨并发方向 {direction}", concurrent)
+            run.parallel(f"{kind} 多轨并发方向 {direction}", concurrent, paired)
 
     # Optional 72-GPU Scale-Out NCCL over external CX-8 RDMA fabric (disabling NVLink P2P/SHM/NVLS)
-    if run.site.get("scaleout_nccl"):
+    if run.site.get("scaleout_nccl") and len(paired) == run.trays:
         from gb300.modules import mpi, _hpc_wrap, score_collective
         so_args = mpi(run, "microbenchmarks/nccl_tests.sh",
                       ["--op", "allreduce", "--test-params", "-b 8M -e 2G -f 2 -g 1 -c 1"],
@@ -922,7 +945,7 @@ def network(run):
             for key in ("link_downed_delta", "fec_err_delta"):
                 if key in pr:
                     run.metric("08_external_network", h, pr["port"], key, pr[key])
-    run.parallel("采集测后网卡误码与掉链计数", check_ib_delta)
+    run.parallel("采集测后网卡误码与掉链计数", check_ib_delta, paired)
 
 
 def execute(run, module):

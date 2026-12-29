@@ -61,7 +61,7 @@ def _metric_stats(all_metrics, name, entity_filter=None):
 
 def hardware_coverage(runs):
     """Count measured entities, independently of their performance verdicts."""
-    hosts = list(next(iter(runs.values()))["trays"])
+    hosts = next((list(doc["trays"]) for doc in runs.values() if doc.get("trays")), [])
     rows = []
     for module, label, expected, keys in (
             ("01_gpu", "GPU", 4, ("bf16_median_tflops", "fp8_median_tflops", "fp4_median_tflops",
@@ -72,7 +72,7 @@ def hardware_coverage(runs):
             ("07_storage", "NVMe", 3, ("fio_read_gbs", "fio_randread_iops")),
             ("08_network", "网口", 6, ("negotiated_rate_gbps", "fec_err_delta", "link_downed_delta")),
             ("04_burnin_12h", "长稳 GPU", 4, ("burnin_power_avg_w",))):
-        if module not in runs:
+        if module not in runs or runs[module].get("_not_run"):
             continue
         by_host = {h: {} for h in hosts}
         for m in runs[module].get("metrics", []):
@@ -134,16 +134,16 @@ def generate_session_report(session_dir: Path, *, runs_by_mod=None):
                 else:
                     mandatory_skips.append(rc)
 
-    executed_mods = [m for m in ALL_MODULES if m in runs_by_mod]
+    executed_mods = [m for m in ALL_MODULES if m in runs_by_mod and not runs_by_mod[m].get("_not_run")]
     unrun_mods = [m for m in ALL_MODULES if m not in runs_by_mod]
     coverage = hardware_coverage(runs_by_mod) if rack else []
-    statuses = [runs_by_mod[m]["status"] for m in executed_mods]
+    statuses = [doc["status"] for doc in runs_by_mod.values()]
     gaps = [row for row in coverage if row[2] != row[3] or row[4]]
     if gaps:
         statuses.append("INCOMPLETE")
     if unrun_mods or mandatory_skips or any(not r.get("optional") for r in incompletes) or not rack:
         statuses.append("INCOMPLETE")
-    statuses.extend(r["status"] for r in failures if not r.get("optional") or r["status"] == "FAIL")
+    statuses.extend(r["status"] for r in failures)
     overall_status = ck.worst(statuses)
 
     # Build Theoretical vs Measured Comparison Rows
@@ -316,12 +316,16 @@ def generate_session_report(session_dir: Path, *, runs_by_mod=None):
     if unrun_mods:
         names = [f"{m}({specs.module_title(m)})" for m in unrun_mods]
         attention_p2.append(f"当前会话尚有 **{len(unrun_mods)}/{len(ALL_MODULES)}** 个模块未执行：{', '.join(names)}")
-    if mandatory_skips:
-        by_item = {}
-        for s in mandatory_skips:
-            by_item.setdefault(f"{s['_mod']}:{s['item']}", set()).add(s["detail"])
-        for k, reasons in sorted(by_item.items()):
-            attention_p2.append(f"必测项跳过 `{k}`：{'; '.join(sorted(reasons))}（需确认现场配置或另行提供凭证）")
+    skipped = {}
+    for inc in incompletes:
+        if inc.get("optional"):
+            attention_p2.append(f"[选测 INCOMPLETE] `{inc['_mod']}` `{inc['item']}` {inc['host']}　{inc['detail']}")
+    for s in mandatory_skips + optional_skips:
+        label = "选测" if s.get("optional") else "必测"
+        key = (label, s["_mod"], s["item"], s["detail"])
+        skipped.setdefault(key, set()).add(s["host"])
+    for (label, mod, item, reason), hosts in skipped.items():
+        attention_p2.append(f"[{label} SKIP] `{mod}` `{item}` {'、'.join(sorted(hosts))}　{reason}")
 
     ts_tag = session_dir.name.removeprefix("session_")
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -349,10 +353,8 @@ def generate_session_report(session_dir: Path, *, runs_by_mod=None):
     else:
         if attention_p0:
             md.append(f"### 1. 失败 / 错误 / 证据不完整项（共 {len(attention_p0)} 项 — 必须解决后方可签收）")
-            for item in attention_p0[:40]:
+            for item in attention_p0:
                 md.append(f"- {item}")
-            if len(attention_p0) > 40:
-                md.append(f"- ... 其余 {len(attention_p0) - 40} 项详见各模块 `check_details.csv`")
             md.append("")
         if attention_p1:
             md.append(f"### 2. 与理论值差异过大 / 慢卡木桶效应高亮项（共 {len(attention_p1)} 项 — 建议重点复核）")
@@ -362,7 +364,7 @@ def generate_session_report(session_dir: Path, *, runs_by_mod=None):
                 md.append(f"- ... 其余 {len(attention_p1) - 40} 处已在 `{xlsx_name}` 对应单元格标色高亮")
             md.append("")
         if attention_p2:
-            md.append(f"### 3. 未执行模块与必测跳过提示（共 {len(attention_p2)} 项 — 签认前需补齐或人工确认）")
+            md.append(f"### 3. 未执行模块与跳过原因（共 {len(attention_p2)} 项）")
             for item in attention_p2:
                 md.append(f"- {item}")
             md.append("")
@@ -433,13 +435,14 @@ def generate_session_report(session_dir: Path, *, runs_by_mod=None):
         txt.append("  * 自动检查已通过。人工凭证与未回填项须独立核签。")
     for p_title, items in (("P0 失败/错误/未完成", attention_p0),
                            ("P1 理论值偏差与慢卡预警", attention_p1),
-                           ("P2 未测模块与必测跳过", attention_p2)):
+                           ("P2 未执行模块与跳过原因", attention_p2)):
         if items:
             txt.append(f"  >> {p_title} ({len(items)} 项):")
-            for it in items[:25]:
+            limit = 25 if items is attention_p1 else len(items)
+            for it in items[:limit]:
                 txt.append("     - " + it.replace("**", "").replace("`", ""))
-            if len(items) > 25:
-                txt.append(f"     ... 其余 {len(items) - 25} 项见 Markdown 报告与 Excel 高亮单元格")
+            if len(items) > limit:
+                txt.append(f"     ... 其余 {len(items) - limit} 项见 Markdown 报告与 Excel 高亮单元格")
     txt.append("-" * 88)
     for key, h, n, expected, ids in gaps:
         txt.append(f"  缺测 {key} {h} {n}/{expected} 编号 {ids if n else '全缺'}")
@@ -451,7 +454,7 @@ def generate_session_report(session_dir: Path, *, runs_by_mod=None):
         else:
             d = runs_by_mod[mod]
             c = d.get("counts", {})
-            txt.append(f"  {mod:<16} {d['status']:<10} PASS={c.get('PASS',0)} FAIL={c.get('FAIL',0)} ERR={c.get('ERROR',0)} SKIP={c.get('SKIP',0)} | {d.get('_source_dir','')}")
+            txt.append(f"  {mod:<16} {d['status']:<10} PASS={c.get('PASS',0)} FAIL={c.get('FAIL',0)} ERR={c.get('ERROR',0)} INC={c.get('INCOMPLETE',0)} SKIP={c.get('SKIP',0)} | {d.get('_source_dir','')}")
     txt.append("-" * 88)
     txt.append("[三、关键指标 vs GB300 理论峰值对照]")
     for r in comp_rows:
