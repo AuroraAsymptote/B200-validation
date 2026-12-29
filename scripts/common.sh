@@ -29,7 +29,7 @@ export SESSION_DIR="${SESSION_DIR:-${REPORT_DIR}/session_${SESSION_ID}}"
 export DCGM_LOG_DIR="${DCGM_LOG_DIR:-/var/log/nvidia-dcgm}"
 export OFFLINE_BUNDLE_DIR="${OFFLINE_BUNDLE_DIR:-${REPO_ROOT}/offline_bundle}"
 
-# 现场可选项见 docs/GB300测试手册.md。账号口令只从主控环境或受保护的本地文件加载。
+# 现场配置见 README.md。账号口令只从主控环境或受保护的本地文件加载。
 export POWER_SHELF_IP="${POWER_SHELF_IP:-}"
 export REDFISH_USER="${REDFISH_USER:-}"
 export REDFISH_PASS="${REDFISH_PASS:-}"
