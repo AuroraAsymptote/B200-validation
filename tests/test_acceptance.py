@@ -311,7 +311,9 @@ class Rack(unittest.TestCase):
                               SESSION_ID="20261229_120000",
                               SESSION_DIR=str(self.root/"reports"/"session_20261229_120000"),
                               SSH_USER="root", HPC_BENCH_DIR="/opt/hpc", DCGM_LOG_DIR=tmp.name,
-                              NVDEBUG_BIN="nvdebug", POWER_SHELF_IP="", REDFISH_USER="", REDFISH_PASS="")
+                              NVDEBUG_BIN="nvdebug", POWER_SHELF_IP="", REDFISH_USER="", REDFISH_PASS="",
+                              GB300_HPC_IMAGE="", GB300_PYTORCH_IMAGE="",
+                              GB300_DCGM_IMAGE="", GB300_TOOLS_IMAGE="")
         self.env.start()
         self.addCleanup(self.env.stop)
         self.stack = contextlib.ExitStack()
