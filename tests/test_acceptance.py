@@ -91,11 +91,11 @@ class Checks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp) / "offline_bundle"
             self.assertFalse(preflight.check_bundle(bdir)["exists"])
-            (bdir / "debs").mkdir(parents=True)
+            (bdir / "debs" / "dcgm").mkdir(parents=True)
             (bdir / "sources").mkdir(parents=True)
             (bdir / "apt_arm64").mkdir(parents=True)
             f1 = bdir / "debs" / "cuda-keyring_1.1-1_all.deb"
-            f2 = bdir / "debs" / "nvidia-hpc-benchmarks-local-repo-ubuntu2404-26.11_1.0-1_arm64.deb"
+            f2 = bdir / "debs" / "dcgm" / "datacenter-gpu-manager-4-multinode-cuda13_4.8.0-2_arm64.deb"
             f3 = bdir / "sources" / "nvbandwidth-v1.0.0.tar.gz"
             f4 = bdir / "sources" / "STREAM-master.tar.gz"
             f5 = bdir / "apt_arm64" / "fio_3.36_arm64.deb"
@@ -432,6 +432,35 @@ class Rack(unittest.TestCase):
         md_txt = md_p.read_text(encoding="utf-8")
         self.assertIn("GPU0 memtest failed", md_txt)
         self.assertIn("GPU算力!C9", md_txt)
+        # Verify default burn-in target in Sheet 05 (sheet7.xml F21) is 12 hours
+        with zipfile.ZipFile(xlsx_p) as zf:
+            s7_xml = zf.read("xl/worksheets/sheet7.xml").decode("utf-8")
+            self.assertRegex(s7_xml, r'r="F21"[^>]*><v>12(?:\.0)?</v>')
+
+    def test_inventory_dossier_generation(self):
+        env = self.make("00_env")
+        env.online = HOSTS[:2]
+        for h in env.online:
+            f = env.folder(h)
+            (f / "os.log").write_text('PRETTY_NAME="Ubuntu 24.04.2 LTS"\n', encoding="utf-8")
+            (f / "kernel.log").write_text("6.8.0-1020-nvidia-64k\n", encoding="utf-8")
+            (f / "page_size.log").write_text("65536\n", encoding="utf-8")
+            (f / "bios_sysfs.log").write_text("product_name=GB300 Tray\nbios_version=2.1.0\nbios_date=11/2026\nproduct_serial=SN-TRAY-01\n", encoding="utf-8")
+            (f / "lscpu.log").write_text("Architecture: aarch64\nModel name: Neoverse-V2\nSocket(s): 2\nCPU(s): 144\n", encoding="utf-8")
+            (f / "meminfo.log").write_text("MemTotal: 996147200 kB\n", encoding="utf-8")
+            (f / "inventory.csv").write_text("0, GPU-0001, NVIDIA GB300, 279552, 580.196.11, 97.00.50.00.01\n", encoding="utf-8")
+            (f / "nvme_sysfs.log").write_text("nvme0 | SAMSUNG MZTL63T8HFLT | S777N01 | GDC5302Q | 32.0 GT/s PCIe | x4 | 3.840\n", encoding="utf-8")
+            (f / "nic_fw.log").write_text("mlx5_0 | fw=40.51.1000 | board=MT_0000001234 | pci=0000:03:00.0 | rate=800 Gb/sec (4X XDR) | state=4: ACTIVE\n", encoding="utf-8")
+        env.archive()
+        inv_md = next(env.session_dir.glob("GB300_NVL72_软硬件配置与版本清册_*.md"))
+        inv_json = next(env.session_dir.glob("GB300_NVL72_软硬件配置与版本清册_*.json"))
+        txt = inv_md.read_text(encoding="utf-8")
+        self.assertIn("580.196.11", txt)
+        self.assertIn("SAMSUNG MZTL63T8HFLT", txt)
+        self.assertIn("40.51.1000", txt)
+        doc = json.loads(inv_json.read_text(encoding="utf-8"))
+        self.assertEqual(doc["online_trays"], 2)
+        self.assertEqual(len(doc["nvmes"]), 2)
 
     def test_offline_and_busy_no_stress(self):
         for issue in ("offline", "busy"):

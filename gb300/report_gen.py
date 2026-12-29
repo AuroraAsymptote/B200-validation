@@ -242,6 +242,8 @@ def generate_session_report(session_dir: Path):
              None, last_val("burnin_gpu_temp_max_c") or last_val("power_gpu_temp_max_c"), False)
     add_comp("功耗与长稳", "HBM3e 显存最高温度", "C", None, thr["hbm_temp_max_c"],
              None, last_val("burnin_hbm_temp_max_c") or last_val("power_hbm_temp_max_c"), False)
+    add_comp("功耗与长稳", "Grace CPU 核心最高温度", "C", None, thr["cpu_temp_max_c"],
+             None, last_val("burnin_cpu_temp_max_c") or last_val("power_cpu_temp_max_c"), False)
     add_comp("功耗与长稳", "热降频 / 硬件制动次数", "次", 0, 0,
              None, last_val("burnin_thermal_throttle_events") if last_val("burnin_thermal_throttle_events") is not None else last_val("power_thermal_throttle_events"), False)
 
@@ -286,6 +288,8 @@ def generate_session_report(session_dir: Path):
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     xlsx_files = sorted(session_dir.glob("GB300_NVL72_验收记录表_*.xlsx"))
     xlsx_name = xlsx_files[-1].name if xlsx_files else "未生成"
+    inv_files = sorted(session_dir.glob("GB300_NVL72_软硬件配置与版本清册_*.md"))
+    inv_name = inv_files[-1].name if inv_files else "待运行 00_env 生成"
 
     # Build Markdown report
     md = []
@@ -294,6 +298,7 @@ def generate_session_report(session_dir: Path):
     md.append(f"- **生成时间**：`{now_str}`（由规则引擎程序确定性生成，零 AI 推断）")
     md.append(f"- **会话目录**：`{session_dir.name}`")
     md.append(f"- **已执行模块当前总评**：**`{overall_status}`**（已测 {len(executed_mods)}/{len(ALL_MODULES)} 个模块，失败/错误记录 {len(failures)} 条，必测跳过 {len(mandatory_skips)} 条，Excel 偏差高亮 {len(highlights)} 处）")
+    md.append(f"- **软硬件版本与型号清册**：`{inv_name}`")
     md.append(f"- **自动回填验收表格**：`{xlsx_name}`（红底粗体=不达标/严重偏离理论基线；黄底粗体=轻度偏离需复核）")
     md.append(f"- **理论规格依据文件**：`configs/gb300_theoretical_specs.json`")
     md.append("")

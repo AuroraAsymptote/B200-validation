@@ -38,6 +38,82 @@ def stored(run, host, file):
     return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
 
 
+def _cfg_img(run, key, env_key):
+    return (run.site.get(key) or os.environ.get(env_key, "")).strip()
+
+
+def _nvbw_cmd(run, extra_args):
+    timg = _cfg_img(run, "tools_image", "GB300_TOOLS_IMAGE")
+    base = ["nvbandwidth", "--format", "json", *extra_args]
+    if not timg:
+        return base
+    return bash('''
+timg=$1; shift
+if command -v nvbandwidth >/dev/null 2>&1; then
+    exec "$@"
+elif command -v docker >/dev/null 2>&1 && docker image inspect "$timg" >/dev/null 2>&1; then
+    exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 "$timg" "$@"
+else
+    exit 77
+fi
+''', timg, *base)
+
+
+def _hpc_wrap(run, mpi_args, ranks):
+    """Run bare-metal MPI directly when available, or via local offline hpc_image container."""
+    himg = _cfg_img(run, "hpc_image", "GB300_HPC_IMAGE")
+    if not himg:
+        return mpi_args
+    c_args = ["--allow-run-as-root" if a == "mpirun" else ("/workspace" if a == run.hpc else a)
+              for a in mpi_args]
+    if c_args and c_args[0] == "--allow-run-as-root":
+        c_args = ["mpirun", "--allow-run-as-root", *[x for x in c_args[1:] if x != "--allow-run-as-root"]]
+    multi = ranks > run.gpus_per_tray and run.trays > 1
+    return bash('''
+hpc_dir=$1; himg=$2; root_dir=$3; multi=$4; shift 4
+if [[ -x "$hpc_dir/hpl-mxp.sh" ]]; then
+    cd "$hpc_dir"
+    exec "$@"
+fi
+command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1 || exit 77
+ib_arg=()
+[[ -d /dev/infiniband ]] && ib_arg=(--device=/dev/infiniband)
+if [[ "$multi" == "1" ]]; then
+    rsh_script="$root_dir/docker_mpi_rsh.sh"
+    cat > "$rsh_script" <<'EOS'
+#!/usr/bin/env bash
+ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -l|-p|-o|-F|-i) ssh_opts+=("$1" "$2"); shift 2 ;;
+    -x|-q|-n|-T) ssh_opts+=("$1"); shift ;;
+    -*) ssh_opts+=("$1"); shift ;;
+    *) host="$1"; shift; break ;;
+  esac
+done
+ib=()
+[[ -d /dev/infiniband ]] && ib=(--device=/dev/infiniband)
+exec ssh "${ssh_opts[@]}" "$host" docker run -i --rm --gpus all --net=host --ipc=host \
+  --ulimit memlock=-1 --ulimit stack=67108864 "${ib[@]}" "__HIMG__" "$@"
+EOS
+    sed -i "s|__HIMG__|$himg|g" "$rsh_script"
+    chmod +x "$rsh_script"
+    shift  # drop leading mpirun
+    exec docker run --rm --gpus all --net=host --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
+        "${ib_arg[@]}" -v "$HOME/.ssh:/root/.ssh:ro" -v "$root_dir:$root_dir" -w /workspace "$himg" \
+        mpirun --mca plm_rsh_agent "$rsh_script" "$@"
+else
+    # Single-node container run: drop any --hostfile arg
+    clean=()
+    while [[ $# -gt 0 ]]; do
+        if [[ "$1" == "--hostfile" ]]; then shift 2; else clean+=("$1"); shift; fi
+    done
+    exec docker run --rm --gpus all --net=host --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
+        "${ib_arg[@]}" -v "$root_dir:$root_dir" -w /workspace "$himg" "${clean[@]}"
+fi
+''', run.hpc, himg, str(run.root), "1" if multi else "0", *c_args)
+
+
 def execute(run):
     module = run.module[:2]
     g_cnt = run.gpus_per_tray
@@ -202,22 +278,43 @@ def diag(run, h, test, file):
     prefix = f"{run.name}-{test}"
     base = f"/var/tmp/{prefix}-dcgm"
     extra_params = ["-p", "nvbandwidth.is_allowed=true"] if test == "4" else []
+    dcgm_img = _cfg_img(run, "dcgm_image", "GB300_DCGM_IMAGE")
     raw_diag = run.cmd(h, file, bash('''
-command -v dcgmi >/dev/null 2>&1 || exit 77
 test_name=$1
 prefix=$2
 base=$3
-shift 3
-if dcgmi diag --help 2>&1 | grep -q -- '--stats-prefix'; then
-    exec dcgmi diag -r "$test_name" -j --stats-prefix "$prefix" --log-filename "${prefix}.log" "$@"
-else
-    mkdir -m 0750 -p -- "$base"
-    if [[ $EUID == 0 ]] && id -u nvidia-dcgm >/dev/null 2>&1; then
-        chown nvidia-dcgm -- "$base"
+dcgm_img=$4
+shift 4
+if command -v dcgmi >/dev/null 2>&1; then
+    if dcgmi diag --help 2>&1 | grep -q -- '--stats-prefix'; then
+        exec dcgmi diag -r "$test_name" -j --stats-prefix "$prefix" --log-filename "${prefix}.log" "$@"
+    else
+        mkdir -m 0750 -p -- "$base"
+        if [[ $EUID == 0 ]] && id -u nvidia-dcgm >/dev/null 2>&1; then
+            chown nvidia-dcgm -- "$base"
+        fi
+        exec dcgmi diag -r "$test_name" -j --statspath "$base" --log-filename "${prefix}.log" "$@"
     fi
-    exec dcgmi diag -r "$test_name" -j --statspath "$base" --log-filename "${prefix}.log" "$@"
+elif [[ -n "$dcgm_img" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$dcgm_img" >/dev/null 2>&1; then
+    exec docker run --rm --gpus all --net=host --ipc=host --entrypoint bash "$dcgm_img" -c '
+        started_he=0
+        if ! dcgmi discovery -l </dev/null >/dev/null 2>&1; then
+            nv-hostengine </dev/null >/dev/null 2>&1 || true
+            started_he=1
+            sleep 1
+        fi
+        trap "(( started_he == 1 )) && nv-hostengine -t </dev/null >/dev/null 2>&1 || true" EXIT
+        tname=$1; pfx=$2; shift 2
+        if dcgmi diag --help 2>&1 | grep -q -- "--stats-prefix"; then
+            dcgmi diag -r "$tname" -j --stats-prefix "$pfx" "$@"
+        else
+            dcgmi diag -r "$tname" -j "$@"
+        fi
+    ' _ "$test_name" "$prefix" "$@"
+else
+    exit 77
 fi
-''', test, prefix, base, *extra_params),
+''', test, prefix, base, dcgm_img, *extra_params),
             lambda t: ck.dcgm(t, test, gpus_per_tray=g_cnt), 10800, allow_skip=True)
     if test == "4" and raw_diag:
         try:
@@ -265,11 +362,14 @@ exit 77
 def burnin_verify(run):
     """Optional post-burnin functional recovery check (quick GEMM check + NCCL allreduce & alltoall)."""
     g_cnt = run.gpus_per_tray
+    himg = _cfg_img(run, "hpc_image", "GB300_HPC_IMAGE")
     run.parallel("烤机后 GEMM 正确性复验", lambda h: run.cmd(
         h, "post_burnin_gemm_check.log",
-        bash('[[ -x "$1/microbenchmarks/gemm_tests.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
-             run.hpc, *mpi(run, "microbenchmarks/gemm_tests.sh",
-                           ["--params", "--type=fp64emu2 --mode=check --iter=16"], ranks=g_cnt)),
+        _hpc_wrap(run, mpi(run, "microbenchmarks/gemm_tests.sh",
+                           ["--params", "--type=fp64emu2 --mode=check --iter=16"], ranks=g_cnt), g_cnt)
+        if himg else bash('[[ -x "$1/microbenchmarks/gemm_tests.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
+                          run.hpc, *mpi(run, "microbenchmarks/gemm_tests.sh",
+                                        ["--params", "--type=fp64emu2 --mode=check --iter=16"], ranks=g_cnt)),
         lambda t: ck.verdict(
             not re.search(r"\b(failed|incorrect|mismatch)\b", t, re.I) and bool(t.strip()),
             "烤机后 fp64emu2 正确性复验通过"),
@@ -280,6 +380,7 @@ def burnin_verify(run):
         nccl_args = mpi(run, "microbenchmarks/nccl_tests.sh",
                         ["--op", op, "--test-params", "-b 8M -e 1G -f 2 -g 1 -c 1"],
                         run.total_gpus, with_gpu_affinity=False)
+        nccl_args[1:1] = ["-x", "NCCL_NVLS_ENABLE=1"]
         def post_nccl_check(t, op_name=op):
             nonlocal wrong_total, checked_ops
             cleaned = "\n".join(s for s in t.splitlines()
@@ -297,8 +398,9 @@ def burnin_verify(run):
                        f"post_burnin_{op_name}_peak_busbw", round(peak, 2), "GB/s")
             return "PASS", f"烤机后 {run.total_gpus} 卡 NCCL {op_name} #wrong=0，峰值 {peak:.1f} GB/s"
         run.cmd(HEAD, f"post_burnin_nccl_{run.total_gpus}_{op}.log",
-                bash('[[ -x "$1/microbenchmarks/nccl_tests.sh" ]] || exit 77; cd "$1"; shift; exec env NCCL_NVLS_ENABLE=1 "$@"',
-                     run.hpc, *nccl_args),
+                _hpc_wrap(run, nccl_args, run.total_gpus)
+                if himg else bash('[[ -x "$1/microbenchmarks/nccl_tests.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
+                                  run.hpc, *nccl_args),
                 post_nccl_check, 600, optional=True, allow_skip=True)
     if checked_ops > 0:
         run.metric("05_power_burnin", HEAD, "rack", "burnin_collective_wrong_count", wrong_total)
@@ -399,7 +501,7 @@ def mpi(run, relative, params, ranks=None, with_gpu_affinity=True):
     if ranks is None:
         ranks = g_cnt
     args = ["mpirun"]
-    if run.user == "root":
+    if run.user == "root" or (hasattr(os, "geteuid") and os.geteuid() == 0):
         args.append("--allow-run-as-root")
     if ranks > g_cnt:
         path = run.hostfile
@@ -420,6 +522,7 @@ def gemm(run, h, mode, values):
     g_cnt = run.gpus_per_tray
     file = f"gpu_gemm_{mode}"
     path = f"{run.root}/{file}"
+    himg = _cfg_img(run, "hpc_image", "GB300_HPC_IMAGE")
     args = mpi(run, "microbenchmarks/gemm_tests.sh",
                ["--params", f"--type=fp64emu2 --mode={mode} --iter=128 --verbose"], ranks=g_cnt)
     wrapper = args.index("./microbenchmarks/gemm_tests.sh")
@@ -429,20 +532,31 @@ shift
 exec "$@" > "$out.$OMPI_COMM_WORLD_LOCAL_RANK"
 ''', path)
     raw = run.cmd(h, file+".log", bash('''
-[[ -x "$2/microbenchmarks/gemm_tests.sh" ]] || exit 77
-mkdir -p -- "$(dirname "$1")"
-cd "$2"
-out=$1
-n_gpu=$3
-shift 3
+out=$1; hpc_dir=$2; n_gpu=$3; himg=$4; shift 4
+mkdir -p -- "$(dirname "$out")"
 rc=0
-"$@" || rc=$?
+if [[ -x "$hpc_dir/microbenchmarks/gemm_tests.sh" ]]; then
+    cd "$hpc_dir"
+    "$@" || rc=$?
+elif [[ -n "$himg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1; then
+    c_args=()
+    for a in "$@"; do
+        [[ "$a" == "$hpc_dir" ]] && c_args+=("/workspace") || c_args+=("$a")
+    done
+    if [[ "${c_args[0]}" == "mpirun" ]]; then
+        c_args=("mpirun" "--allow-run-as-root" "${c_args[@]:1}")
+    fi
+    docker run --rm --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
+        -v "$(dirname "$out"):$(dirname "$out")" -w /workspace "$himg" "${c_args[@]}" || rc=$?
+else
+    exit 77
+fi
 for ((g=0; g<n_gpu; g++)); do
     echo "===== GPU $g ====="
     if [[ -s "$out.$g" ]]; then cat "$out.$g"; else rc=1; fi
 done
 exit "$rc"
-''', path, run.hpc, str(g_cnt), *args), limit=1800, allow_skip=True)
+''', path, run.hpc, str(g_cnt), himg, *args), limit=1800, allow_skip=True)
     if not raw:
         return
     def summary(t):
@@ -493,21 +607,36 @@ exit "$rc"
             return "FAIL", f"GEMM 稳态掉速 {', '.join(steady_drop_gpus)}"
         return "PASS", f"{g_cnt} 卡 GEMM 结果见摘要"
     run.cmd(h, file+"_summary.log", bash('''
-cd "$1"
-out=$2
-n_gpu=$3
-shift 3
-for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_results.sh ./gemm_parse_results.sh; do
-    if [[ -x $parser ]]; then
-        for ((g=0; g<n_gpu; g++)); do
-            echo "===== GPU $g ====="
-            "$parser" "$@" "$out.$g"
+hpc_dir=$1; out=$2; n_gpu=$3; himg=$4; shift 4
+if [[ -d "$hpc_dir" ]]; then
+    cd "$hpc_dir"
+    for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_results.sh ./gemm_parse_results.sh; do
+        if [[ -x $parser ]]; then
+            for ((g=0; g<n_gpu; g++)); do
+                echo "===== GPU $g ====="
+                "$parser" "$@" "$out.$g"
+            done
+            exit 0
+        fi
+    done
+fi
+if [[ -n "$himg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1; then
+    exec docker run --rm -v "$(dirname "$out"):$(dirname "$out"):ro" -w /workspace "$himg" bash -c '
+        out=$1; n_gpu=$2; shift 2
+        for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_results.sh ./gemm_parse_results.sh; do
+            if [[ -x $parser ]]; then
+                for ((g=0; g<n_gpu; g++)); do
+                    echo "===== GPU $g ====="
+                    "$parser" "$@" "$out.$g"
+                done
+                exit 0
+            fi
         done
-        exit 0
-    fi
-done
+        exit 127
+    ' _ "$out" "$n_gpu" "$@"
+fi
 exit 127
-''', run.hpc, path, str(g_cnt),
+''', run.hpc, path, str(g_cnt), himg,
             *(["--correctness"] if mode == "check" else ["--stats", "--drops"])), summary)
 
 
@@ -581,8 +710,9 @@ def gpu(run):
                                round(value, 2), "TFLOP/s",
                                note=f"mnk={mnk} rounds={[round(v, 2) for v in per_round]}")
                     return ck.threshold(value, run.site["minima"].get(label), "TFLOP/s")
+                pimg = _cfg_img(run, "pytorch_image", "GB300_PYTORCH_IMAGE")
                 run.cmd(h, f"{label}_gpu{g}.log", bash('''
-uuid=$1; cbin=$2; op=$3; dt=$4; kernel=$5; rounds=$6; helper=$7; label=$8; mnk=$9
+uuid=$1; cbin=$2; op=$3; dt=$4; kernel=$5; rounds=$6; helper=$7; label=$8; mnk=$9; pimg=${10}
 export CUDA_VISIBLE_DEVICES="$uuid"
 if command -v "$cbin" >/dev/null 2>&1; then
     extra=()
@@ -595,21 +725,26 @@ if command -v "$cbin" >/dev/null 2>&1; then
             --m="$cur_mnk" --n="$cur_mnk" --k="$cur_mnk" --verification-enabled=true \
             --warmup-iterations=20 --profiling-iterations=50 "${extra[@]}"
     done
-elif [[ -f "$helper" ]]; then
+elif [[ -f "$helper" ]] && python3 -c "import torch" >/dev/null 2>&1; then
     exec python3 "$helper" --dtype "$label" --m "$mnk" --n "$mnk" --k "$mnk" --rounds "$rounds"
+elif [[ -f "$helper" && -n "$pimg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$pimg" >/dev/null 2>&1; then
+    exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 \
+        -e CUDA_VISIBLE_DEVICES="$uuid" -v "$helper:/tmp/gpu_gemm_bench.py:ro" "$pimg" \
+        python3 /tmp/gpu_gemm_bench.py --dtype "$label" --m "$mnk" --n "$mnk" --k "$mnk" --rounds "$rounds"
 else
     exit 77
 fi
 ''', uuids[g], run.site["cutlass_bin"], operation, dtype, kernel, str(rounds),
-                        gemm_helper, label, mnk), score, 2400, optional=is_opt, allow_skip=True)
+                        gemm_helper, label, mnk, pimg), score, 2400, optional=is_opt, allow_skip=True)
         run.parallel(f"稠密 GEMM {label}（{mnk}^3, {rounds} 轮中位数）", benchmark)
         if values and not is_opt:
             spread(run, label, values, run.total_gpus, run.site["median_ratio_gpu"])
 
     # HBM (required copy_sm + optional read_sm/write_sm/copy_tma) & C2C
     hbm_values = {}
+    himg = _cfg_img(run, "hpc_image", "GB300_HPC_IMAGE")
     def run_hbm(h):
-        raw = run.cmd(h, "HBM.json", ["nvbandwidth", "--format", "json", "-t", "device_local_copy_sm"],
+        raw = run.cmd(h, "HBM.json", _nvbw_cmd(run, ["-t", "device_local_copy_sm"]),
                       lambda t: ck.bandwidth(t, ["device_local_copy_sm"], g_cnt,
                                              run.site["minima"].get("hbm"),
                                              run.site["median_ratio_gpu"]),
@@ -621,7 +756,7 @@ fi
                 hbm_values[f"{h}/GPU{gid}"] = st["value"]
                 run.metric("06_gpu_compute", h, f"GPU{gid}", "hbm_copy_sm_gbs", st["value"], "GB/s")
                 run.metric("06_gpu_compute", h, f"GPU{gid}", "hbm_copy_sm_tbs", tb_s, "TB/s")
-        run.cmd(h, "HBM_detail.json", ["nvbandwidth", "--format", "json", "-t", *HBM_EXTRA],
+        run.cmd(h, "HBM_detail.json", _nvbw_cmd(run, ["-t", *HBM_EXTRA]),
                 lambda t: ck.bandwidth(t, HBM_EXTRA, g_cnt), 1800, optional=True, allow_skip=True)
         # HPC-Benchmarks GPU STREAM measures true R+W HBM3e Triad (directly matching 8 TB/s spec)
         def parse_gpu_stream(t):
@@ -634,20 +769,31 @@ fi
                            round(tbs, 4), "TB/s")
             return "PASS", f"GPU STREAM Triad min={min(vals):.3f} max={max(vals):.3f} TB/s"
         run.cmd(h, "HBM_stream_gpu.log", bash('''
-[[ -x "$1/stream-gpu-test.sh" ]] || exit 77
-for ((g=0; g<$2; g++)); do
-    echo "===== GPU $g ====="
-    "$1/stream-gpu-test.sh" --d "$g"
-done
-''', run.hpc, str(g_cnt)), parse_gpu_stream, 900, optional=True, allow_skip=True)
+hpc_dir=$1; n_gpu=$2; himg=$3
+if [[ -x "$hpc_dir/stream-gpu-test.sh" ]]; then
+    for ((g=0; g<n_gpu; g++)); do
+        echo "===== GPU $g ====="
+        "$hpc_dir/stream-gpu-test.sh" --d "$g"
+    done
+elif [[ -n "$himg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1; then
+    exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 -w /workspace "$himg" bash -c '
+        for ((g=0; g<$1; g++)); do
+            echo "===== GPU $g ====="
+            ./stream-gpu-test.sh --d "$g"
+        done
+    ' _ "$n_gpu"
+else
+    exit 77
+fi
+''', run.hpc, str(g_cnt), himg), parse_gpu_stream, 900, optional=True, allow_skip=True)
     run.parallel("HBM 显存带宽", run_hbm)
     if hbm_values:
         spread(run, "HBM", hbm_values, run.total_gpus, run.site["median_ratio_gpu"])
 
     def run_c2c(h):
-        raw = run.cmd(h, "C2C.json", ["nvbandwidth", "--format", "json", "-t", *C2C],
+        raw = run.cmd(h, "C2C.json", _nvbw_cmd(run, ["-t", *C2C]),
                       lambda t: ck.bandwidth(t, C2C, g_cnt), 1800, allow_skip=True)
-        raw_sm = run.cmd(h, "C2C_sm.json", ["nvbandwidth", "--format", "json", "-t", *C2C_SM],
+        raw_sm = run.cmd(h, "C2C_sm.json", _nvbw_cmd(run, ["-t", *C2C_SM]),
                          lambda t: ck.bandwidth(t, C2C_SM, g_cnt), 1800, optional=True, allow_skip=True)
         for src_raw, pairs in ((raw, (("host_to_device_memcpy_ce", "c2c_h2d_gbs"),
                                       ("device_to_host_memcpy_ce", "c2c_d2h_gbs"))),
@@ -694,6 +840,7 @@ done
                 "--nporder", "row", "--n", str(run.site["hpl_single_n"]),
                 "--nb", str(run.site["hpl_nb"]), "--sloppy-type", run.site["hpl_type"]], g_cnt)
             run.cmd(h, f"gpu_{g_cnt}_hpl_mxp_tray.log",
+                    _hpc_wrap(run, hpl_tray_args, g_cnt) if himg else
                     bash('[[ -x "$1/hpl-mxp.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
                          run.hpc, *hpl_tray_args),
                     score_tray_hpl, 3600, optional=True, allow_skip=True)
@@ -731,19 +878,23 @@ done
         if lines and not tag_suffix:
             run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_summary", lines[-1])
         return "PASS", "残差通过 " + (lines[-1] if lines else "，算力见原日志")
-    run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp.log", mpi(run, "hpl-mxp.sh", [
-        "--nprow", str(run.site["hpl_nprow"]), "--npcol", str(run.site["hpl_npcol"]),
-        "--nporder", "row", "--n", str(run.site["hpl_n"]),
-        "--nb", str(run.site["hpl_nb"]), "--sloppy-type", run.site["hpl_type"]], run.total_gpus),
-        lambda t: hpl(t, ""), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True)
+    run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp.log",
+            _hpc_wrap(run, mpi(run, "hpl-mxp.sh", [
+                "--nprow", str(run.site["hpl_nprow"]), "--npcol", str(run.site["hpl_npcol"]),
+                "--nporder", "row", "--n", str(run.site["hpl_n"]),
+                "--nb", str(run.site["hpl_nb"]), "--sloppy-type", run.site["hpl_type"]], run.total_gpus),
+                run.total_gpus),
+            lambda t: hpl(t, ""), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True)
     if run.site.get("hpl_extra_fp8") and run.site["hpl_type"] != "FP8":
         run.log("整柜 HPL-MxP (FP8 极限算力)")
-        run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp_fp8.log", mpi(run, "hpl-mxp.sh", [
-            "--nprow", str(run.site["hpl_nprow"]), "--npcol", str(run.site["hpl_npcol"]),
-            "--nporder", "row", "--n", str(run.site["hpl_n"]),
-            "--nb", str(run.site["hpl_nb"]), "--sloppy-type", "FP8"], run.total_gpus),
-            lambda t: hpl(t, "_fp8"), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
-            optional=True, allow_skip=True)
+        run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp_fp8.log",
+                _hpc_wrap(run, mpi(run, "hpl-mxp.sh", [
+                    "--nprow", str(run.site["hpl_nprow"]), "--npcol", str(run.site["hpl_npcol"]),
+                    "--nporder", "row", "--n", str(run.site["hpl_n"]),
+                    "--nb", str(run.site["hpl_nb"]), "--sloppy-type", "FP8"], run.total_gpus),
+                    run.total_gpus),
+                lambda t: hpl(t, "_fp8"), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
+                optional=True, allow_skip=True)
     run.parallel("DCGM Level 4", lambda h: diag(run, h, "4", "gpu_diag_r4.json"))
 
 
@@ -757,7 +908,7 @@ def comm(run):
 
     tray_p2p_means = {}
     def run_p2p(h):
-        raw = run.cmd(h, "p2p.json", ["nvbandwidth", "--format", "json", "-t", *SUT],
+        raw = run.cmd(h, "p2p.json", _nvbw_cmd(run, ["-t", *SUT]),
                       lambda t: ck.bandwidth(t, SUT, g_cnt, run.site["sut_gbs"]),
                       1800, allow_skip=True)
         if raw:
@@ -769,9 +920,9 @@ def comm(run):
                     run.metric("04_comm_interconnect", h, f"GPU{gid}", f"{name}_mean_gbs",
                                st["mean"], "GB/s",
                                note=f"peers={st['valid_peers']} min={st['min']} p5={st['p5']}")
-        run.cmd(h, "p2p_bidir.json", ["nvbandwidth", "--format", "json", "-t", *SUT_BIDIR],
+        run.cmd(h, "p2p_bidir.json", _nvbw_cmd(run, ["-t", *SUT_BIDIR]),
                 lambda t: ck.bandwidth(t, SUT_BIDIR, g_cnt), 1800, optional=True, allow_skip=True)
-        run.cmd(h, "p2p_sm.json", ["nvbandwidth", "--format", "json", "-t", *SUT_SM],
+        run.cmd(h, "p2p_sm.json", _nvbw_cmd(run, ["-t", *SUT_SM]),
                 lambda t: ck.bandwidth(t, SUT_SM, g_cnt), 1800, optional=True, allow_skip=True)
     run.parallel("单托盘 P2P (CE + SM)", run_p2p)
     if tray_p2p_means:
@@ -797,7 +948,8 @@ def comm(run):
                        "--test-params", f"-b 8 -e {max_size_str} -f 2 -g 1 -c 1"],
                        n, with_gpu_affinity=False)
             args[1:1] = ["-x", "NCCL_NVLS_ENABLE=1"]
-            def launch(h, op=op, n=n, args=args):
+            wrapped_args = _hpc_wrap(run, args, n)
+            def launch(h, op=op, n=n, args=wrapped_args):
                 raw = run.cmd(h, f"comm_nccl_{n}_{op}.log", args,
                               lambda t: ck.nccl(t, n, max_bytes=max_bytes), 3600,
                               cwd=run.hpc if (h == HEAD and os.path.isdir(run.hpc)) else None,
@@ -827,7 +979,8 @@ def comm(run):
                       "--test-params", f"-b 8 -e {max_size_str} -f 2 -g 1 -c 1"],
                       run.total_gpus, with_gpu_affinity=False)
         ex_args[1:1] = ["-x", "NCCL_NVLS_ENABLE=1"]
-        run.cmd(HEAD, f"comm_nccl_{run.total_gpus}_{extra_op}.log", ex_args,
+        run.cmd(HEAD, f"comm_nccl_{run.total_gpus}_{extra_op}.log",
+                _hpc_wrap(run, ex_args, run.total_gpus),
                 lambda t: ck.nccl(t, run.total_gpus, max_bytes=max_bytes), 3600,
                 cwd=run.hpc if os.path.isdir(run.hpc) else None, optional=True, allow_skip=True)
     if core_ops_ok:
@@ -851,8 +1004,9 @@ def comm(run):
             return "INCOMPLETE", "未识别延迟数据"
         return "PASS", "延迟曲线见日志"
     run.cmd(HEAD, f"comm_nvshmem_{run.total_gpus}_alltoall.log",
-            mpi(run, "microbenchmarks/nvshmem_device_tests.sh",
-                ["--op", "alltoall", "--test-params", "-s 1024 -e 16777216"], run.total_gpus),
+            _hpc_wrap(run, mpi(run, "microbenchmarks/nvshmem_device_tests.sh",
+                               ["--op", "alltoall", "--test-params", "-s 1024 -e 16777216"],
+                               run.total_gpus), run.total_gpus),
             nvshmem, 1800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True)
     loom_failures = 0
     for suite in ("gpu-to-rack", "pairwise", "fabric-stress", "all-to-one", "multicast"):

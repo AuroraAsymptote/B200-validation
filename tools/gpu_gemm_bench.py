@@ -8,15 +8,54 @@ Exits 77 if PyTorch or the requested precision is unavailable so the suite skips
 import argparse
 import json
 import math
+import multiprocessing as mp
 import statistics
 import sys
 import time
 
 
+def _burn_worker(gpu_idx: int, duration_s: float, mnk: int, q):
+    import torch
+    torch.cuda.set_device(gpu_idx)
+    dev = torch.device(f"cuda:{gpu_idx}")
+    n_gpus = torch.cuda.device_count()
+    peer_dev = torch.device(f"cuda:{(gpu_idx + 1) % n_gpus}") if n_gpus > 1 else None
+    use_fp8 = hasattr(torch, "float8_e4m3fn") and hasattr(torch, "_scaled_mm")
+    a_bf = torch.randn((mnk, mnk), device=dev, dtype=torch.bfloat16)
+    b_bf = torch.randn((mnk, mnk), device=dev, dtype=torch.bfloat16)
+    if use_fp8:
+        a_f8 = a_bf.to(torch.float8_e4m3fn)
+        b_f8 = b_bf.to(torch.float8_e4m3fn).t()
+        sa = torch.tensor(1.0, device=dev, dtype=torch.float32)
+        sb = torch.tensor(1.0, device=dev, dtype=torch.float32)
+    hbm_buf = torch.randn((256 * 1024 * 1024,), device=dev, dtype=torch.bfloat16)  # 512 MiB stream buffer
+    p2p_src = torch.randn((32 * 1024 * 1024,), device=dev, dtype=torch.bfloat16) if peer_dev else None
+    iters = 0
+    t_end = time.monotonic() + duration_s
+    while time.monotonic() < t_end:
+        for _ in range(8):
+            if use_fp8:
+                out = torch._scaled_mm(a_f8, b_f8, scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
+                if isinstance(out, tuple):
+                    out = out[0]
+            else:
+                out = torch.matmul(a_bf, b_bf)
+            out2 = torch.matmul(a_bf, b_bf)
+            hbm_buf.add_(0.0001)
+            if peer_dev is not None:
+                _ = p2p_src.to(peer_dev, non_blocking=True)
+            iters += 1
+        torch.cuda.synchronize(dev)
+        if not (torch.isfinite(out[0, 0]).item() and torch.isfinite(out2[0, 0]).item()):
+            q.put((gpu_idx, False, iters, "Non-finite tensor detected during burn-in"))
+            return
+    q.put((gpu_idx, True, iters, "OK"))
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Dense GPU GEMM acceptance microbenchmark")
+    parser = argparse.ArgumentParser(description="Dense GPU GEMM acceptance microbenchmark & burn-in helper")
     parser.add_argument("--dtype", choices=("bf16", "fp8", "fp4", "tf32", "fp16", "fp32", "fp64"),
-                        required=True)
+                        default="bf16")
     parser.add_argument("--m", type=int, default=16384)
     parser.add_argument("--n", type=int, default=16384)
     parser.add_argument("--k", type=int, default=16384)
@@ -24,6 +63,8 @@ def main():
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--preheat-seconds", type=float, default=1.5)
+    parser.add_argument("--burn-seconds", type=float, default=0.0,
+                        help="Run continuous multi-GPU FP8+BF16+HBM+NVLink thermal/power burn-in")
     args = parser.parse_args()
 
     try:
@@ -35,6 +76,27 @@ def main():
     if not torch.cuda.is_available():
         print("CUDA device not available", file=sys.stderr)
         return 77
+
+    if args.burn_seconds > 0:
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        n_gpus = torch.cuda.device_count()
+        procs = [ctx.Process(target=_burn_worker, args=(g, args.burn_seconds, args.m, q))
+                 for g in range(n_gpus)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join()
+        results = [q.get() for _ in range(len(procs)) if not q.empty()]
+        ok = len(results) == n_gpus and all(r[1] for r in results)
+        print(json.dumps({
+            "mode": "burn",
+            "gpus": n_gpus,
+            "seconds": args.burn_seconds,
+            "verified": ok,
+            "results": results,
+        }, ensure_ascii=False))
+        return 0 if ok else 1
 
     device = torch.device("cuda:0")
     m, n, k = args.m, args.n, args.k

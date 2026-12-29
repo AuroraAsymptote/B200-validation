@@ -2,6 +2,7 @@
 import csv
 import ipaddress
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -102,29 +103,83 @@ done
             run.metric("02_inventory", h, "tray", "active_nvlink_endpoints", tray_links)
             with run.lock:
                 total_active_links += tray_links
-        nvme_env_raw = run.cmd(h, "nvme.json", ["nvme", "list", "-o", "json"], allow_skip=True)
+        nvme_env_raw = run.cmd(h, "nvme.json", ["nvme", "list", "-o", "json"],
+                               optional=True, allow_skip=True)
+        nvme_sys_raw = run.cmd(h, "nvme_sysfs.log", bash('''
+shopt -s nullglob
+ctrls=(/sys/class/nvme/nvme*)
+if (( ${#ctrls[@]} == 0 )); then echo "NO_NVME_SYSFS"; exit 0; fi
+for d in "${ctrls[@]}"; do
+    [[ -e "$d" ]] || continue
+    name=$(basename "$d")
+    model=$(tr -d '\r\n' < "$d/model" 2>/dev/null | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' || echo "N/A")
+    serial=$(tr -d '\r\n' < "$d/serial" 2>/dev/null | tr -d ' ' || echo "N/A")
+    fw=$(tr -d '\r\n' < "$d/firmware_rev" 2>/dev/null | tr -d ' ' || echo "N/A")
+    speed=$(tr -d '\r\n' < "$d/device/current_link_speed" 2>/dev/null || echo "N/A")
+    width=$(tr -d '\r\n' < "$d/device/current_link_width" 2>/dev/null || echo "N/A")
+    sects=0
+    for ns in "/sys/block/${name}n"*/size; do
+        [[ -r "$ns" ]] || continue
+        s=$(cat "$ns" 2>/dev/null || echo 0)
+        sects=$((sects + s))
+    done
+    tb=$(awk -v s="$sects" 'BEGIN{printf "%.3f", (s * 512.0) / 1e12}')
+    echo "$name | $model | $serial | $fw | $speed | x$width | $tb"
+done
+'''), optional=True, allow_skip=True)
+        e1s_n = m2_n = 0
         if nvme_env_raw:
             try:
                 devs = json.loads(nvme_env_raw).get("Devices", [])
                 e1s_n = sum(1 for d in devs if (d.get("PhysicalSize") or d.get("UsedBytes") or 0) / 1e12 >= 2.8)
                 m2_n = sum(1 for d in devs if 0 < (d.get("PhysicalSize") or d.get("UsedBytes") or 0) / 1e12 < 2.8)
-                run.metric("02_inventory", h, "tray", "e1s_drives_detected", e1s_n)
-                run.metric("02_inventory", h, "tray", "m2_drives_detected", m2_n)
             except Exception:
                 pass
+        elif nvme_sys_raw and "NO_NVME_SYSFS" not in nvme_sys_raw:
+            for sline in nvme_sys_raw.splitlines():
+                sp = [x.strip() for x in sline.split("|")]
+                if len(sp) >= 7:
+                    try:
+                        cap_v = float(sp[6])
+                        if cap_v >= 2.8:
+                            e1s_n += 1
+                        elif cap_v > 0:
+                            m2_n += 1
+                    except ValueError:
+                        pass
+        if e1s_n or m2_n:
+            run.metric("02_inventory", h, "tray", "e1s_drives_detected", e1s_n)
+            run.metric("02_inventory", h, "tray", "m2_drives_detected", m2_n)
         pci_raw = run.cmd(h, "pci.log", ["lspci", "-nn"])
-        run.cmd(h, "dmidecode.log", ["dmidecode", "-t", "bios", "-t", "system"],
-                optional=True, allow_skip=True)
+        run.cmd(h, "dmidecode.log", bash('''
+if [[ $EUID -eq 0 ]]; then exec dmidecode -t bios -t system;
+elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then exec sudo -n dmidecode -t bios -t system;
+else exec dmidecode -t bios -t system; fi
+'''), optional=True, allow_skip=True)
         bios_raw = run.cmd(h, "bios_sysfs.log", bash('''
-for f in bios_version bios_date product_name board_name; do
+for f in sys_vendor product_name board_name bios_version bios_date product_serial; do
     p="/sys/class/dmi/id/$f"
-    [[ -r "$p" ]] && echo "$f=$(tr -d '\r\n' < "$p")"
+    if [[ -r "$p" ]]; then
+        echo "$f=$(tr -d '\r\n' < "$p")"
+    elif [[ -e "$p" ]] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        val=$(sudo -n cat "$p" 2>/dev/null | tr -d '\r\n' || true)
+        [[ -n "$val" ]] && echo "$f=$val"
+    fi
 done
 exit 0
 '''), optional=True, allow_skip=True)
-        run.cmd(h, "bmc_info.log", ["ipmitool", "mc", "info"], optional=True, allow_skip=True)
-        run.cmd(h, "bmc_sel.log", ["ipmitool", "sel", "elist", "last", "50"],
-                optional=True, allow_skip=True)
+        run.cmd(h, "bmc_info.log", bash('''
+command -v ipmitool >/dev/null 2>&1 || exit 77
+if [[ $EUID -eq 0 ]]; then exec ipmitool mc info;
+elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then exec sudo -n ipmitool mc info;
+else exec ipmitool mc info; fi
+'''), optional=True, allow_skip=True)
+        run.cmd(h, "bmc_sel.log", bash('''
+command -v ipmitool >/dev/null 2>&1 || exit 77
+if [[ $EUID -eq 0 ]]; then exec ipmitool sel elist last 50;
+elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then exec sudo -n ipmitool sel elist last 50;
+else exec ipmitool sel elist last 50; fi
+'''), optional=True, allow_skip=True)
         nic_fw_raw = run.cmd(h, "nic_fw.log", bash('''
 shopt -s nullglob
 devs=(/sys/class/infiniband/*)
@@ -133,8 +188,32 @@ for d in "${devs[@]}"; do
     name=$(basename "$d")
     fw=$(tr -d '\r\n' < "$d/fw_ver" 2>/dev/null || echo "N/A")
     bid=$(tr -d '\r\n' < "$d/board_id" 2>/dev/null || echo "N/A")
-    echo "$name | fw=$fw | board=$bid"
+    pci=$(basename "$(readlink -f "$d/device" 2>/dev/null || echo "")" 2>/dev/null || echo "N/A")
+    rate=$(tr -d '\r\n' < "$d/ports/1/rate" 2>/dev/null || echo "N/A")
+    state=$(tr -d '\r\n' < "$d/ports/1/state" 2>/dev/null || echo "N/A")
+    echo "$name | fw=$fw | board=$bid | pci=$pci | rate=$rate | state=$state"
 done
+'''), optional=True, allow_skip=True)
+        run.cmd(h, "sw_versions.log", bash('''
+echo "arch=$(uname -m 2>/dev/null || echo N/A)"
+if command -v ofed_info >/dev/null 2>&1; then
+    echo "ofed_ver=$(ofed_info -s 2>/dev/null | tr -d ':' | head -n1)"
+elif command -v modinfo >/dev/null 2>&1; then
+    echo "mlx5_ver=$(modinfo -F version mlx5_core 2>/dev/null | head -n1 || echo N/A)"
+fi
+if command -v dpkg-query >/dev/null 2>&1; then
+    imv=$(dpkg-query -W -f='${Version}' nvidia-imex 2>/dev/null || true)
+    [[ -n "$imv" ]] && echo "imex_ver=$imv"
+fi
+if command -v mpirun >/dev/null 2>&1; then
+    echo "mpi_ver=$(mpirun --version 2>/dev/null | head -n1)"
+fi
+if command -v docker >/dev/null 2>&1; then
+    echo "container_ver=$(docker --version 2>/dev/null | head -n1)"
+elif command -v enroot >/dev/null 2>&1; then
+    echo "container_ver=enroot $(enroot version 2>/dev/null | head -n1)"
+fi
+exit 0
 '''), optional=True, allow_skip=True)
         if pci_raw:
             mlx_funcs = len(re.findall(r"15b3:", pci_raw, re.I))
@@ -152,8 +231,14 @@ done
         cards = list(csv.reader(stored(run, h, "inventory.csv").splitlines(), skipinitialspace=True))
         osrelease = run.cmd(h, "os.log", ["cat", "/etc/os-release"])
         kernel = run.cmd(h, "kernel.log", ["uname", "-r"])
-        dcgm = run.cmd(h, "dcgm.log", ["dcgmi", "-v"], version, allow_skip=True)
-        toolkit = run.cmd(h, "nvcc.log", ["nvcc", "--version"], cuda, allow_skip=True)
+        dcgm_img = run.site.get("dcgm_image") or os.environ.get("GB300_DCGM_IMAGE", "")
+        dcgm_cmd = (bash('if command -v dcgmi >/dev/null 2>&1; then exec dcgmi -v; '
+                         'elif command -v docker >/dev/null 2>&1 && docker image inspect "$1" >/dev/null 2>&1; '
+                         'then exec docker run --rm --entrypoint bash "$1" -c "dcgmi -v"; '
+                         'else exit 77; fi', dcgm_img)
+                    if dcgm_img else ["dcgmi", "-v"])
+        dcgm = run.cmd(h, "dcgm.log", dcgm_cmd, version, allow_skip=True)
+        toolkit = run.cmd(h, "nvcc.log", ["nvcc", "--version"], cuda, optional=True, allow_skip=True)
         if cards and len(cards[0]) >= 5:
             run.metric("02_inventory", h, "tray", "driver_version", cards[0][4].strip())
         if toolkit:
@@ -388,8 +473,21 @@ fi
                 values[h] = triad_mbs
             return ck.threshold(triad_mbs, run.site["minima"].get("triad") if record_main else None, "MB/s Triad")
 
-        run.cmd(h, "stream.log", ["env", f"OMP_NUM_THREADS={run.site['cpu_cores']}",
-                                  "OMP_PROC_BIND=spread", run.site["stream_bin"]],
+        tools_img = run.site.get("tools_image") or os.environ.get("GB300_TOOLS_IMAGE", "")
+        stream_cmd = (bash('''
+nt=$1; sbin=$2; timg=$3
+if command -v "$sbin" >/dev/null 2>&1; then
+    exec env OMP_NUM_THREADS="$nt" OMP_PROC_BIND=spread "$sbin"
+elif [[ -n "$timg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$timg" >/dev/null 2>&1; then
+    exec docker run --rm --ipc=host -e OMP_NUM_THREADS="$nt" -e OMP_PROC_BIND=spread "$timg" \
+        bash -c 'command -v "$1" >/dev/null 2>&1 && exec "$1" || exec stream_200m || exec stream' _ "$sbin"
+else
+    exit 77
+fi
+''', str(run.site["cpu_cores"]), run.site["stream_bin"], tools_img)
+                      if tools_img else ["env", f"OMP_NUM_THREADS={run.site['cpu_cores']}",
+                                         "OMP_PROC_BIND=spread", run.site["stream_bin"]])
+        run.cmd(h, "stream.log", stream_cmd,
                 lambda t: parse_stream(t, "tray_triad_gbs", True, "tray"), 900, allow_skip=True)
         for s in range(sockets):
             # On 72-core Grace Neoverse V2 sockets, 36 spread threads often achieve higher
@@ -440,8 +538,21 @@ printf '%s\n' "$best_out"
             return ck.threshold(val, run.site["minima"].get("cpu"), "bogo ops/s")
         run.metric("09_cpu_memory", h, "tray", "stress_ng_vm_elapsed_s", float(row[1]), "s")
         return "PASS", f"内存校验 {row[1]}s"
-    run.cmd(h, "stress.log", ["stress-ng", *args, "--verify", "--metrics-brief", "--stdout",
-                              "--timeout", f"{duration}s"], stress, duration+180, allow_skip=True)
+    tools_img = run.site.get("tools_image") or os.environ.get("GB300_TOOLS_IMAGE", "")
+    stress_args = ["stress-ng", *args, "--verify", "--metrics-brief", "--stdout",
+                   "--timeout", f"{duration}s"]
+    if tools_img:
+        stress_args = bash('''
+timg=$1; shift
+if command -v stress-ng >/dev/null 2>&1; then
+    exec "$@"
+elif command -v docker >/dev/null 2>&1 && docker image inspect "$timg" >/dev/null 2>&1; then
+    exec docker run --rm --ipc=host "$timg" "$@"
+else
+    exit 77
+fi
+''', tools_img, *stress_args)
+    run.cmd(h, "stress.log", stress_args, stress, duration+180, allow_skip=True)
     edac_post = run.cmd(h, "edac_post.log", bash('''
 shopt -s nullglob
 files=(/sys/devices/system/edac/mc/mc*/ue_count)
