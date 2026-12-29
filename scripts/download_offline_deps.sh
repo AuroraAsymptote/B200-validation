@@ -59,7 +59,7 @@ APT_PACKAGES=(
   fio libaio1t64 stress-ng iperf3 nvme-cli ipmitool numactl
   perftest rdma-core ibverbs-utils ethtool pciutils dmidecode
   openmpi-bin libopenmpi-dev pdsh rasdaemon rsync tmux
-  gcc g++ make cmake ninja-build libboost-program-options-dev
+  gcc g++ make cmake ninja-build libboost-program-options-dev iproute2 iputils-ping libnuma-dev
 )
 
 usage() {
@@ -69,7 +69,7 @@ usage() {
 
 选项:
   --all                 下载宿主机离线 deb 包(DCGM 4.8.0-2 全套) + 全部开源基准源码 + Ubuntu 24.04 ARM64 工具包
-  --all-with-images     推荐：在 --all 基础上，一并拉取并导出 3 个 NGC linux/arm64 核心测试镜像（纯离线开箱即测）
+  --all-with-images     推荐：在 --all 基础上，一并拉取并导出 3 个 NGC linux/arm64 核心测试镜像（完整物料校验）
   --debs                仅下载 CUDA ARM64 Keyring 与 DCGM 4.8.0-2 (含 multinode-cuda13) ARM64 离线 deb 包
   --sources             仅下载开源基准源码包 (nvbandwidth v1.0.0 / nvloom v2.3.0 / CUTLASS v4.9.1 / STREAM 等)
   --images              仅拉取并导出 NGC linux/arm64 容器镜像 (hpc-benchmarks:26.11 / pytorch:26.12-py3 / dcgm:4.8.0)
@@ -161,7 +161,7 @@ write_helper_scripts() {
 1. Ubuntu Server 24.04 LTS (arm64, 64 KiB 页内核) / NVIDIA DGX OS 7+
    - https://ubuntu.com/download/server/arm
 
-2. NVIDIA Datacenter GPU Driver R580 LTS (>= 580.95.05，当前最新 580.196.11) 或 R595 (595.112.13) + 同版本 nvidia-imex
+2. NVIDIA Datacenter GPU Driver R580 LTS (>= 580.95.05) 或 R595 (595.112.13) + 同版本 nvidia-imex
    - https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/
 
 3. NVIDIA DOCA-Host / DOCA-OFED 3.6.1 LTS (arm64-sbsa, 含 CX-8/BF3 mlx5 驱动、GPUDirect RDMA、perftest)
@@ -181,38 +181,38 @@ if [[ $EUID -ne 0 ]]; then
 fi
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "[1/4] 离线安装 Ubuntu 24.04 ARM64 宿主机系统工具包 (apt_arm64/*.deb)..."
-if compgen -G "${BUNDLE_DIR}/apt_arm64/*.deb" >/dev/null 2>&1; then
-  dpkg -i "${BUNDLE_DIR}"/apt_arm64/*.deb || true
+cd "$BUNDLE_DIR"
+[[ $(dpkg --print-architecture) == arm64 ]] || { echo "需使用 arm64 主机"; exit 1; }
+sha256sum -c SHA256SUMS
+command -v docker
+command -v nvcc
+echo "[1/4] 核对依赖并安装系统工具及 DCGM"
+packages=(./apt_arm64/*.deb ./debs/dcgm/*.deb)
+apt-get --no-download --no-remove -s install "${packages[@]}"
+apt-get --no-download --no-remove -y install "${packages[@]}"
+systemctl enable --now nvidia-dcgm
+systemctl is-active --quiet nvidia-dcgm
+echo "[2/4] 导入本地容器镜像"
+for img in images/*.tar*; do
+  docker load -i "$img"
+done
+echo "[3/4] 构建 STREAM 和 nvbandwidth"
+tmpdir=$(mktemp -d)
+trap 'rm -rf -- "$tmpdir"' EXIT
+tar -xzf sources/STREAM-master.tar.gz -C "$tmpdir"
+gcc -O3 -fopenmp -DSTREAM_ARRAY_SIZE=200000000 -DNTIMES=20 "$tmpdir/STREAM-master/stream.c" -o /usr/local/bin/stream
+mkdir "$tmpdir/nvb"
+tar -xzf sources/nvbandwidth-v1.0.0.tar.gz --strip-components=1 -C "$tmpdir/nvb"
+cmake -S "$tmpdir/nvb" -B "$tmpdir/nvb-build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$tmpdir/nvb-build" --parallel 4
+install -m 755 "$tmpdir/nvb-build/nvbandwidth" /usr/local/bin/nvbandwidth
+/usr/local/bin/nvbandwidth --help >/dev/null
+echo "[4/4] 核对 FP4 profiler"
+if ! command -v cutlass_profiler >/dev/null; then
+  echo "请按手册使用离线 CUTLASS 源码构建 SM103a profiler，再运行预检" >&2
+  exit 1
 fi
-
-echo "[2/4] 离线安装 DCGM 4.8.0-2 与 multinode-cuda13 多节点插件 (debs/dcgm/*.deb)..."
-if compgen -G "${BUNDLE_DIR}/debs/dcgm/*.deb" >/dev/null 2>&1; then
-  dpkg -i "${BUNDLE_DIR}"/debs/dcgm/*.deb || true
-  systemctl enable --now nvidia-dcgm >/dev/null 2>&1 || true
-fi
-
-echo "[3/4] 离线导入 NGC linux/arm64 测试容器镜像 (images/*.tar*)..."
-if command -v docker >/dev/null 2>&1 && compgen -G "${BUNDLE_DIR}/images/*.tar*" >/dev/null 2>&1; then
-  for img in "${BUNDLE_DIR}"/images/*.tar*; do
-    echo "  docker load < $img"
-    if [[ "$img" == *.gz ]]; then gunzip -c "$img" | docker load; else docker load -i "$img"; fi
-  done
-fi
-
-echo "[4/4] 本地编译 OpenMP STREAM (/usr/local/bin/stream)..."
-if [[ -f "${BUNDLE_DIR}/sources/STREAM-master.tar.gz" ]] && command -v gcc >/dev/null 2>&1; then
-  tmpdir=$(mktemp -d)
-  tar -xzf "${BUNDLE_DIR}/sources/STREAM-master.tar.gz" -C "$tmpdir"
-  src=$(find "$tmpdir" -name "stream.c" | head -n1)
-  if [[ -n "$src" ]]; then
-    gcc -O3 -fopenmp -DSTREAM_ARRAY_SIZE=200000000 -DNTIMES=20 "$src" -o /usr/local/bin/stream
-    chmod +x /usr/local/bin/stream
-    echo "  已生成 /usr/local/bin/stream"
-  fi
-  rm -rf "$tmpdir"
-fi
-echo "离线包与镜像导入完成（全程零外网访问）。"
+echo "基础依赖导入完成。请逐托盘检查 helper 路径并运行 --check。"
 EOF
   chmod +x "$OUT_DIR/install_on_gb300.sh"
 }
@@ -246,14 +246,8 @@ if (( DO_APT == 1 )); then
     echo "  -> [DRY-RUN] 将缓存 arm64 APT 包: ${APT_PACKAGES[*]}"
   else
     mkdir -p "${OUT_DIR}/apt_arm64"
-    host_arch=$(uname -m 2>/dev/null || echo unknown)
-    if [[ "$host_arch" == "aarch64" || "$host_arch" == "arm64" ]] && command -v apt-get >/dev/null 2>&1; then
-      (
-        cd "${OUT_DIR}/apt_arm64"
-        apt-get update -y || true
-        apt-get download "${APT_PACKAGES[@]}" || true
-      )
-    elif command -v docker >/dev/null 2>&1; then
+    host_arch=$(uname -m)
+    if command -v docker >/dev/null 2>&1; then
       echo "  当前主机为 ${host_arch}，通过 Docker (ubuntu:24.04 linux/arm64) 递归下载 ARM64 deb 依赖..."
       docker run --rm --platform linux/arm64 -v "${OUT_DIR}/apt_arm64:/out" ubuntu:24.04 bash -c "
         set -e
@@ -262,9 +256,10 @@ if (( DO_APT == 1 )); then
         apt-get install -y --download-only -o Dir::Cache::archives=/out ${APT_PACKAGES[*]}
         rm -f /out/lock /out/partial/* 2>/dev/null || true
         rmdir /out/partial 2>/dev/null || true
-      " || echo "  [提示] Docker 跨架构拉取 Ubuntu 24.04 arm64 包未成功，可在 Ubuntu 24.04 arm64 环境执行 --apt 补齐。"
+      "
     else
-      echo "  [提示] 当前非 Ubuntu arm64 且无 Docker，已跳过 apt_arm64 缓存（可在 arm64 准备机运行 --apt）。"
+      echo "递归下载依赖需可运行 linux/arm64 Ubuntu 24.04 的 Docker" >&2
+      exit 1
     fi
   fi
 fi
@@ -285,7 +280,12 @@ if (( DRY_RUN == 0 )); then
   (
     cd "$OUT_DIR"
     rm -f SHA256SUMS
-    find debs sources images apt_arm64 -type f 2>/dev/null | sort | xargs -r sha256sum > SHA256SUMS || true
+    mkdir -p debs sources images apt_arm64
+    find debs sources images apt_arm64 install_on_gb300.sh -type f -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
   )
-  bash "${SCRIPT_DIR}/check_env.sh" --mode bundle --bundle-dir "$OUT_DIR" --verify-hash || true
+  if (( DO_DEBS && DO_SOURCES && DO_IMAGES && DO_APT )); then
+    bash "${SCRIPT_DIR}/check_env.sh" --mode bundle --bundle-dir "$OUT_DIR" --verify-hash
+  else
+    echo "仅完成选定部分，不能作为齐套交付。请用 --check-bundle 复核。"
+  fi
 fi

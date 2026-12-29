@@ -25,7 +25,7 @@ from gb300 import extras
 from gb300 import preflight
 from gb300 import excel_report
 from gb300 import report_gen
-from gb300 import specs
+from gb300 import specs, rack, disks
 
 HOSTS = [f"192.0.2.{i}" for i in range(1, 19)]
 
@@ -45,6 +45,10 @@ def matrix(names, n, value):
     table = [["N/A" if i == j else str(value) for j in range(n)] for i in range(n)]
     return json.dumps({"nvbandwidth": {"testcases": [
         dict(status="Passed", name=name, bandwidth_matrix=table) for name in names]}})
+
+
+CPU_INFO = ("Architecture: aarch64\nSocket(s): 2\nCPU(s): 144\n"
+            "Core(s) per socket: 72\nThread(s) per core: 1\n")
 
 
 def nccl_log():
@@ -77,7 +81,7 @@ class Checks(unittest.TestCase):
         pre_ib = "mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=10\n"
         post_ib = "mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=12\n"
         res_ok, rows = ck.ib_counters_delta(pre_ib, post_ib)
-        self.assertEqual(res_ok[0], "PASS")
+        self.assertEqual(res_ok[0], "FAIL")
         self.assertEqual(rows[0]["rate_gbps"], 800.0)
         self.assertEqual(rows[0]["fec_err_delta"], 2)
         post_down = "mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=1 | fec_err=12\n"
@@ -108,8 +112,9 @@ class Checks(unittest.TestCase):
                 encoding="utf-8",
             )
             rep = preflight.check_bundle(bdir, verify_hash=True)
-            self.assertTrue(rep["ready"])
-            self.assertTrue(rep["sha256_ok"])
+            self.assertFalse(rep["ready"])
+            self.assertFalse(rep["hpc_deliverable_ok"])
+            self.assertFalse(rep["sha256_ok"])
             self.assertIn("fio", rep["apt_matched"])
             f4.write_bytes(b"corrupted")
             rep_bad = preflight.check_bundle(bdir, verify_hash=True)
@@ -127,7 +132,7 @@ class Checks(unittest.TestCase):
             "services": {},
         }]
         mods = preflight.evaluate_modules(fake_probe, runner.DEFAULTS.copy())
-        self.assertTrue(all(v[0] == "READY" for v in mods.values()))
+        self.assertTrue(all(v[0] == "BLOCKED" for v in mods.values()))
 
     def test_fio(self):
         results = []
@@ -347,7 +352,7 @@ class Rack(unittest.TestCase):
         if args[0] == "nvidia-imex-ctl":
             return 0, "".join(host+" READY\n" for host in HOSTS)
         if args[0] == "nvbandwidth":
-            return 0, matrix(modules.SUT, 4, 810)
+            return 0, matrix(args[args.index("-t")+1:], 4, 810)
         if args[0] == "dcgmi":
             plugin = args[args.index("--run")+1]
             if plugin == "mnnvbandwidth":
@@ -355,7 +360,11 @@ class Rack(unittest.TestCase):
                     matrix(["multinode_"+n for n in modules.SUT], 72, 810))
             return 0, json.dumps(mn_report(plugin))
         if args[0] == "mpirun":
-            return 0, "1024 9.81\n" if any("nvshmem" in arg for arg in args) else nccl_log()
+            if any("nvshmem" in arg for arg in args):
+                return 0, "1024 9.81\n"
+            n = int(args[args.index("-np")+1])
+            ranks = "".join(f"# Rank {i} on t{i//4} device {i%4}\n" for i in range(n))
+            return 0, ranks + "MNNVL enabled\n16 nvls channels\n" + nccl_log().replace("770 0", "850 0")
         raise AssertionError(f"unexpected {args}")
 
     def fake_process(self, args, **opts):
@@ -392,7 +401,7 @@ class Rack(unittest.TestCase):
             inner = tf.extractfile(f"{run.name}/trays/{HOSTS[0]}_02_comm_nvlink.tar.gz")
             with tarfile.open(fileobj=io.BytesIO(inner.read())) as tray:
                 self.assertEqual(len(json.load(tray.extractfile(f"{HOSTS[0]}/nvloom_multicast.entities.json"))),4)
-        self.assertEqual(len([c for h,c in self.calls if "reduce_scatter" in c]),19)
+        self.assertEqual(len([c for h,c in self.calls if "reduce_scatter" in c]),21)
         self.assertTrue(any("mnnvbandwidth.targetNumPairs=-1" in c for h,c in self.calls))
         self.assertEqual(len([c for h,c in self.calls if "nvloom" in c]),5)
         # Verify auto-filled Excel checklist & programmatic report were generated in session_dir
@@ -479,18 +488,20 @@ class Rack(unittest.TestCase):
         run = self.make("04_burnin_12h",60)
         with patch.object(subprocess, "Popen", self.fake_process):
             modules.mndiag(run,"mnubergemm","burn","mnubergemm.time_to_run=60",60)
-        self.assertEqual(run.status(),"INCOMPLETE")
+        self.assertEqual(run.status(),"FAIL")
         self.assertFalse((run.head/"burn.stdout.txt").exists())
 
     def test_gpu_and_host_modules(self):
         original = self.reply
         def fixture(h, args):
             cmd = args[0]
+            if cmd == "nvidia-smi" and "topo" in args:
+                return 0, "".join(f"GPU{i} X NV18 0-71 {i//2} N/A\n" for i in range(4))
             if cmd == "nvidia-smi" and args[-1] == "-x":
                 card = ("<gpu><gpu_fabric><state>Completed</state><status>Success</status></gpu_fabric>"
                         "<ecc_errors><volatile><uncorrectable><total>0</total></uncorrectable></volatile>"
                         "</ecc_errors><remapped_rows><remapping_failure>No</remapping_failure></remapped_rows></gpu>")
-                return 0, "<nvidia_smi_log>"+card*4+"</nvidia_smi_log>"
+                return 0, "<nvidia_smi_log>"+"".join(card.replace("<gpu>",f"<gpu><uuid>GPU-{h}-{g}</uuid>") for g in range(4))+"</nvidia_smi_log>"
             if cmd == "bash":
                 joined = " ".join(args)
                 if "dcgmi diag" in joined:
@@ -503,14 +514,23 @@ class Rack(unittest.TestCase):
                     rows = [dict(entity_group_id=1,entity_id=g,status="Pass") for g in range(4)]
                     tests = [dict(name=n,test_summary={"status":"Pass"},results=rows) for n in names]
                     return 0,json.dumps({"DCGM Diagnostic":{"test_categories":[{"tests":tests}]}})
+                if "stream-gpu-test" in joined:
+                    return 0, "Triad: 6250000\n"*4
+                if "nvbandwidth --format" in joined:
+                    cases = [dict(name=n,status="Passed",bandwidth_matrix=[[190]]) for n in modules.C2C[:2]]
+                    return 0, "".join(f"=== {g} 1 10\n" + json.dumps(dict(nvbandwidth=dict(testcases=cases))) +
+                                      "\n" for g in args[-2:])
                 if "cutlass_profiler" in joined:
-                    return 0,"===== ROUND 1 =====\nProblem ID: 1\nDisposition: Passed\nMath: 1440000 GFLOP/s\n"
+                    return 0,"===== ROUND 1 =====\nProblem ID: 1\nDisposition: Passed\nMath: 7000000 GFLOP/s\n"*3
                 if "cpu_fma_fp64" in joined:
-                    return 0,"elapsed_s=5.0000 total_flops=2.6e11 fp64_fma_gops=52.100 checksum=1.0\n"
+                    return 0, ("=== single ===\n" + "".join(
+                        f"core={i} verified=1 vec_elems=2 elapsed_s=5.01 fp64_fma_gops=52.1\n" for i in (0,72)) +
+                        "=== all ===\n" + "".join(
+                        f"core={i} verified=1 vec_elems=2 elapsed_s=30.1 fp64_fma_gops=48.2\n" for i in range(144)))
                 if "numactl --cpunodebind" in joined:
                     return 0,"Copy: 400000\nScale: 400000\nAdd: 400000\nTriad: 380000\nSolution Validates\n"
                 if "edac" in joined:
-                    return 0,"NO_EDAC\n"
+                    return 0,"mc0 0\n"
                 if "current_link_speed" in joined:
                     return 0,"nvme0 | 32.0 GT/s PCIe | x4 | NVMe\n"
                 if "/sys/class/infiniband" in joined:
@@ -523,7 +543,7 @@ class Rack(unittest.TestCase):
                 return 0,"rank 0 GEMM\n"
             if cmd == "nvbandwidth":
                 names = args[args.index("-t")+1:]
-                cases = [dict(name=n,status="Passed",bandwidth_matrix=[[700,700,700,700]]) for n in names]
+                cases = [dict(name=n,status="Passed",bandwidth_matrix=[[3100]*4]) for n in names]
                 return 0, json.dumps(dict(nvbandwidth=dict(testcases=cases)))
             if cmd == "env" and "cutlass_profiler" in args:
                 return 0,"Problem ID: 1\nDisposition: Passed\nMath: 1440000 GFLOP/s\n"
@@ -534,14 +554,18 @@ class Rack(unittest.TestCase):
             if cmd in ("tar","cat") and args != modules.BOOT and "meminfo" not in args[-1]:
                 return 77,""
             if cmd == "lscpu":
-                return 0,"Socket(s): 2\nCPU(s): 144\n"
+                return 0,CPU_INFO
             if cmd == "cat" and args[-1] == "/proc/meminfo":
                 return 0,"MemTotal: 980000000 kB\n"
             if cmd == "stress-ng":
-                return 0, "stress-ng: metrc: [1] cpu 500 300.0 60 0.0 1000\nsuccessful run completed\n"
+                method = "cpu" if "--cpu" in args else "vm"
+                return 0, f"stress-ng: metrc: [1] {method} 500 900.0 60 0.0 1000\nsuccessful run completed\n"
             if cmd == "env":
                 return 0, "Copy: 400\nScale: 500\nAdd: 500\nTriad: 400\nSolution Validates\n"
-            if cmd in ("numactl", "ip", "rdma", "lspci", "findmnt", "ibstat"):
+            if cmd == "numactl":
+                return 0, "".join(f"node {n} cpus: " + " ".join(map(str, range(72*n,72*n+72))) +
+                                  f"\nnode {n} size: 452000 MB\n" for n in range(2))
+            if cmd in ("ip", "rdma", "lspci", "findmnt", "ibstat"):
                 return 0,"data\n"
             if cmd == "nvme":
                 return 0,'{"critical_warning":0,"media_errors":0}\n'
@@ -549,17 +573,61 @@ class Rack(unittest.TestCase):
                 return 0,"nvme0\n"
             return original(h,args)
         self.reply = fixture
-        for idx,want in [(1,"PASS"),(5,"PASS"),(6,"PASS"),(7,"SKIP"),(8,"SKIP")]:
+        for idx,want in [(1,"PASS"),(5,"PASS"),(6,"PASS"),(7,"FAIL"),(8,"INCOMPLETE")]:
             run = self.make(runner.MODULES[idx])
             with patch.object(subprocess,"Popen",self.fake_process):
                 modules.execute(run)
             self.assertEqual(run.status(),want,[r for r in run.records if r["status"]!="PASS"
                                                  and not r["optional"]][:2])
+            if idx in (1,5,6):
+                self.assertEqual(run.archive(),0)
+                report = next(run.session_dir.glob("*验收总结报告*.md")).read_text(encoding="utf-8")
+                self.assertIn("硬件实测覆盖", report)
+                self.assertIn("| GPU | 72/72 | 无 |", report)
+                if idx == 5:
+                    self.assertIn("| 核 | 2592/2592 | 无 |", report)
+            if idx == 5:
+                self.assertEqual(len([m for m in run.metrics if m["name"] == "core_fp64_fma_gops"]),2592)
+                self.assertEqual(len([m for m in run.metrics if m["name"] == "single_core_fp64_fma_gops"]),36)
             if idx == 1:
+                for key in ("bf16_median_tflops", "fp8_median_tflops", "fp4_median_tflops",
+                            "hbm_stream_triad_tbs", "dcgm_l4_fail_skip"):
+                    self.assertEqual(len({(m["host"], m["entity"]) for m in run.metrics if m["name"] == key}),72)
                 m_names = {m["name"] for m in run.metrics}
                 self.assertIn("hpl_mxp_pflops", m_names)
                 self.assertIn("hpl_mxp_lu_pflops", m_names)
         self.assertFalse(any(extras.FIO in c for _,c in self.calls))
+
+    def test_full_window_and_inline_collective_validation(self):
+        from concurrent.futures import Future
+        run = self.make("04_burnin_12h", 43200)
+        run.online = HOSTS
+        run.add(runner.HEAD, "baseline", ("PASS", "mock"))
+        def watch(w):
+            for h in HOSTS:
+                path = run.folder(h)/w.label
+                path.write_text("".join(f"GPU {g} 60 62 1340 99 1500 0\n" for g in range(4)))
+                path.with_suffix(".frames").write_text("")
+            return True
+        def launch(h, args):
+            self.assertIn(runner.OWNED_JOB, args)
+            return 0,f"RACK_BURN node={HOSTS.index(h)} ranks=72 rounds=432000 seconds=43230 wrong=0\n"
+        def enter(owner):
+            owner.jobs = [Future() for _ in range(72)]
+            return owner
+        self.reply = launch
+        with patch.object(power.Watch,"__enter__",watch), patch.object(power.Watch,"__exit__",return_value=None), \
+                patch.object(power.HostBurnCompanion,"__enter__",enter), \
+                patch.object(power,"synchronized_window",return_value=(43200.75,72,97800,96480)), \
+                patch.object(ck,"dmon",return_value=("PASS","mock")), \
+                patch.object(subprocess,"Popen",self.fake_process):
+            power._stress(run,False)
+        self.assertEqual(run.status(),"PASS",[r for r in run.records if r["status"]!="PASS"][:2])
+        metrics = {m["name"]:m["value"] for m in run.metrics}
+        self.assertEqual(metrics["sustained_load_hours"],12)
+        self.assertEqual(metrics["sustained_collective_errors"],0)
+        self.assertEqual(metrics["burnin_gpu_total_peak_kw"],97.8)
+        self.assertEqual(len([m for m in run.metrics if m["name"]=="burnin_power_avg_w"]),72)
 
     def test_monitor_guard(self):
         run = self.make("03_power",600)
@@ -567,7 +635,7 @@ class Rack(unittest.TestCase):
         with patch.object(power.Watch,"start",lambda self,h: None), patch.object(
                 subprocess,"Popen",self.fake_process):
             power.stress(run, True)
-        self.assertEqual(run.status(),"SKIP")
+        self.assertEqual(run.status(),"INCOMPLETE")
         self.assertFalse(self.calls)
 
     def test_environment_and_recovery(self):
@@ -583,20 +651,31 @@ class Rack(unittest.TestCase):
             if "-x" in args:
                 cu = "00000000-0000-0000-0000-000000000000" if zero_domain else "11111111-2222-3333-4444-555555555555"
                 card = (f"<gpu><fabric><state>Completed</state><status>Success</status>"
-                        f"<clusterUuid>{cu}</clusterUuid></fabric></gpu>")
-                return 0,"<log>"+card*4+"</log>"
+                        f"<clusterUuid>{cu}</clusterUuid><cliqueId>0</cliqueId></fabric></gpu>")
+                return 0,"<log>"+"".join(card.replace("<gpu>", f"<gpu><uuid>GPU-{h}-{g}</uuid>")
+                                          for g in range(4))+"</log>"
+            if args[0] == "ipmitool":
+                return 0, "CPU | 01 | ok | 2.3 | 50 degrees C"
+            if args[0] == "bash" and "fw_ver" in " ".join(args):
+                return 0, "mlx5_0 | fw=1.0\n"
             if args[0] == "bash" and "systemctl" in " ".join(args):
                 return 0, "nvidia-dcgm=active\nnvidia-persistenced=active\nnvidia-imex=active\n"
-            values = {"lscpu":"Socket(s): 2\nCPU(s): 144", "getconf":"65536", "dcgmi":"dcgmi 4.7.0",
+            values = {"lscpu":CPU_INFO, "getconf":"65536", "dcgmi":"dcgmi 4.7.0",
                       "nvcc":"CUDA release 13.0", "cat":"MemTotal: 980000000 kB"}
             return 0,values.get(args[0],"ok")
         self.reply = reply
+        for obj, fn in ((rack, "verify_firmware"), (rack, "inspect_devices"), (disks, "inventory"),
+                        (extras, "network_identity"), (extras, "network"), (extras, "storage"),
+                        (modules, "burnin_verify")):
+            self.stack.enter_context(patch.object(obj, fn))
         env = self.make("00_env")
-        self.assertEqual(self.execute(env),0)
+        env.site["manual_evidence"] = dict.fromkeys(("backplane", "cold_plates", "manifold", "boards",
+            "fru", "redundancy", "leak_selftest", "oob_failover", "console"), "record-1")
+        self.assertEqual(self.execute(env),0,[r for r in env.records if not r["optional"] and r["status"]!="PASS"][:2])
         self.assertTrue(any(m["name"]=="same_domain_gpus" and m["value"]==72 for m in env.metrics))
         rebooted = True
         recovery = self.make("09_recovery")
-        self.assertEqual(self.execute(recovery),0)
+        self.assertEqual(self.execute(recovery),0,[r for r in recovery.records if not r["optional"] and r["status"]!="PASS"][:2])
         self.assertEqual(len([r for r in recovery.records if r["item"]=="reboot"]),18)
         self.assertFalse(any("reboot" in c for _,c in self.calls))
         # Multi-tray rack with all-zero ClusterUUID must fail fabric_domain
@@ -623,54 +702,56 @@ class Rack(unittest.TestCase):
                 card = ("<gpu><ecc_errors><volatile><uncorrectable><total>0</total></uncorrectable>"
                         "</volatile></ecc_errors><remapped_rows><remapping_failure>No</remapping_failure>"
                         "</remapped_rows></gpu>")
-                return 0,"<log>"+card*4+"</log>"
+                return 0,"<log>"+"".join(card.replace("<gpu>",f"<gpu><uuid>GPU-{h}-{g}</uuid>") for g in range(4))+"</log>"
             if args[0]=="ipmitool":
                 return 0,"CPU | 01 | ok | 2.3 | 50 degrees C"
             if args[0] in ("tar","cat") and args != modules.BOOT:
                 return 77,""
             return original(h,args)
         self.reply = reply
-        def watch(obj):
-            for h in HOSTS:
-                (obj.run.folder(h)/obj.label).write_text("".join(
-                    f"GPU {g} 50 60 1350 95 1450 0\n" for g in range(4)))
-            return True
-        with patch.object(power.Watch,"__enter__",watch), \
-             patch.object(power.HostBurnCompanion,"__enter__",lambda obj: obj):
-            for mod in ("03_power","04_burnin_12h"):
-                run = self.make(mod,1)
-                self.assertEqual(self.execute(run),1)
-                self.assertEqual(run.status(),"INCOMPLETE",
-                                 [r for r in run.records if r["status"]!="PASS" and not r["optional"]][:3])
-                self.assertEqual(len([r for r in run.records if r["item"]=="duration"]),1)
-                self.assertEqual(len([r for r in run.records if r["item"]=="bmc_sdr_post.log"]),18)
-                self.assertTrue(any(r["item"]=="液冷" and r["status"]=="SKIP" for r in run.records))
+        for mod in ("03_power", "04_burnin_12h"):
+            run = self.make(mod, 1)
+            self.assertEqual(self.execute(run), 1)
+            self.assertEqual(run.status(), "INCOMPLETE")
+            self.assertTrue(any(r["item"] == "load_gate" for r in run.records))
+            self.assertFalse(any(r["item"] == "duration" for r in run.records))
+            self.assertEqual(len([r for r in run.records if r["item"] == "bmc_sdr_post.log"]), 18)
+        self.assertFalse(any("mndiag" in c for _, c in self.calls))
 
     def test_network_directions(self):
         def reply(h, args):
+            if args[0]=="bash" and "===RAIL===" in " ".join(args):
+                cmd, size = ("ib_write_bw",4) if "ib_write_bw" in " ".join(args) else ("iperf3",2)
+                return 0, ("===RAIL===\n"+reply(h,[cmd])[1]+"\n")*size
             if args[0]=="iperf3":
                 return 0,'{"end":{"sum_received":{"bits_per_second":180000000000}}}'
             if args[0]=="ib_write_bw":
-                return 0,"  65536   123456   0.00    395.75    5.3\n"
+                return 0,"  1048576   123456   0.00    755.75    5.3\n"
             if args[0]=="ib_write_lat":
                 return 0," 8       2000          3.81           6.42         3.95               3.96           0.12             4.07\n"
             if args[0]=="ping":
                 return 0,"3 packets transmitted, 3 received, 0% packet loss\n"
             if args[0]=="bash" and "/sys/class/infiniband" in " ".join(args):
-                return 0,"mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=0\n"
+                return 0,"".join(f"mlx5_{i}:1 | rate={800 if i<4 else 200} Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=0\n"
+                                 for i in range(6))
             return 0,"data"
         self.reply = reply
         run = self.make("08_network")
-        v6_hosts = [f"2001:db8::{i}" for i in range(1, 19)]
-        run.site["network"] = [dict(kind="tcp",addresses=v6_hosts),
-                               dict(kind="rdma",device="mlx5_0",addresses=HOSTS)]
-        run.online=HOSTS
-        with patch.object(subprocess,"Popen",self.fake_process), patch("gb300.extras.time.sleep"):
+        run.site["network"] = [dict(kind="rdma" if i<4 else "tcp", device=f"mlx5_{i}", port=1,
+                                interface=f"net{i}", addresses=[f"10.0.{i}.{j}" for j in range(1,19)],
+                                **({"use_cuda": i} if i<4 else {})) for i in range(6)]
+        run.online = HOSTS
+        def identity(run, h):
+            run.snapshot[h] = {"port_map": extras.network_plan(run.site)}
+            run.add(h,"port_identity",("PASS","mock"))
+            return True
+        with patch.object(subprocess,"Popen",self.fake_process), patch("gb300.extras.time.sleep"), \
+                patch.object(extras, "network_identity", identity):
             extras.network(run)
-        self.assertEqual(run.status(),"PASS")
-        for name in ("iperf3","ib_write_bw"):
-            self.assertEqual(len([c for _,c in self.calls if c[0]==name]),36)
-        self.assertEqual(len([c for _,c in self.calls if c[0]=="ib_write_lat"]),18)
+        self.assertEqual(run.status(),"PASS",[r for r in run.records if r["status"]!="PASS"][:2])
+        for name, count in (("iperf3",72), ("ib_write_bw",144), ("ib_write_lat",72)):
+            self.assertEqual(len([c for _,c in self.calls if c[0]==name]),count)
+        self.assertEqual(len([m for m in run.metrics if m["name"].startswith("concurrent_")]),72)
         self.assertTrue(any(m["name"]=="rdma_8b_avg_lat_us" for m in run.metrics))
         self.assertTrue(any(m["name"]=="negotiated_rate_gbps" and m["value"]==800.0 for m in run.metrics))
 
@@ -682,7 +763,8 @@ class Rack(unittest.TestCase):
             stop.set()
             return {"rack_w":135500, "leak":True}
         with patch.object(power,"sample",sample):
-            power.monitor_meter(run,{},stop,1)
+            power.monitor_meter(run,{"fields":{"rack_w":"power","leak":"leak"}},stop,1)
+        self.assertTrue(run.cancel.is_set())
         self.assertEqual(run.status(),"FAIL")
         site = self.root/"bad.json"
         site.write_text('{"meters":[{"url":"https://u:p@server","fields":{"rack_w":"a"}}]}')

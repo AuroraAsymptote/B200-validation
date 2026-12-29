@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional dense GEMM benchmark helper (BF16 / FP8 / FP4 / TF32 / FP64) for GB300 GPU acceptance.
+"""Dense GEMM and 72-rank simultaneous load helper for GB300 GPU acceptance.
 
 Includes a 2-second GPU thermal/DVFS boost pre-heat phase followed by N rounds (default 3)
 of large-matrix (16384^3 default) GEMM timing with numerical correctness verification.
@@ -8,48 +8,54 @@ Exits 77 if PyTorch or the requested precision is unavailable so the suite skips
 import argparse
 import json
 import math
-import multiprocessing as mp
+import os
 import statistics
 import sys
 import time
 
 
-def _burn_worker(gpu_idx: int, duration_s: float, mnk: int, q):
-    import torch
-    torch.cuda.set_device(gpu_idx)
-    dev = torch.device(f"cuda:{gpu_idx}")
-    n_gpus = torch.cuda.device_count()
-    peer_dev = torch.device(f"cuda:{(gpu_idx + 1) % n_gpus}") if n_gpus > 1 else None
-    use_fp8 = hasattr(torch, "float8_e4m3fn") and hasattr(torch, "_scaled_mm")
-    a_bf = torch.randn((mnk, mnk), device=dev, dtype=torch.bfloat16)
-    b_bf = torch.randn((mnk, mnk), device=dev, dtype=torch.bfloat16)
-    if use_fp8:
-        a_f8 = a_bf.to(torch.float8_e4m3fn)
-        b_f8 = b_bf.to(torch.float8_e4m3fn).t()
-        sa = torch.tensor(1.0, device=dev, dtype=torch.float32)
-        sb = torch.tensor(1.0, device=dev, dtype=torch.float32)
-    hbm_buf = torch.randn((256 * 1024 * 1024,), device=dev, dtype=torch.bfloat16)  # 512 MiB stream buffer
-    p2p_src = torch.randn((32 * 1024 * 1024,), device=dev, dtype=torch.bfloat16) if peer_dev else None
-    iters = 0
-    t_end = time.monotonic() + duration_s
-    while time.monotonic() < t_end:
-        for _ in range(8):
-            if use_fp8:
-                out = torch._scaled_mm(a_f8, b_f8, scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
-                if isinstance(out, tuple):
-                    out = out[0]
-            else:
-                out = torch.matmul(a_bf, b_bf)
-            out2 = torch.matmul(a_bf, b_bf)
-            hbm_buf.add_(0.0001)
-            if peer_dev is not None:
-                _ = p2p_src.to(peer_dev, non_blocking=True)
-            iters += 1
-        torch.cuda.synchronize(dev)
-        if not (torch.isfinite(out[0, 0]).item() and torch.isfinite(out2[0, 0]).item()):
-            q.put((gpu_idx, False, iters, "Non-finite tensor detected during burn-in"))
-            return
-    q.put((gpu_idx, True, iters, "OK"))
+def rack_burn(torch, duration, n):
+    """One torchrun process per GPU. All ranks leave on the same collective."""
+    import torch.distributed as dist
+    gpu = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(gpu)
+    dist.init_process_group("nccl")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    if world != 72 or torch.cuda.device_count() != 4:
+        raise RuntimeError("Expected 18 trays with four GPUs each")
+    a = torch.randn((n, n), dtype=torch.bfloat16, device="cuda")
+    b = torch.randn_like(a)
+    x, y = a.to(torch.float8_e4m3fn), b.to(torch.float8_e4m3fn).T
+    scale = torch.ones(1, device="cuda")
+    # 64 MiB per collective. Integer sums are exact in FP32.
+    pattern = torch.arange(2**24, dtype=torch.float32, device="cuda").remainder_(127)
+    expected = pattern * world + world * (world + 1) // 2
+    data = torch.empty_like(pattern)
+    dist.barrier()
+    torch.cuda.synchronize()
+    start = time.monotonic()
+    rounds = 0
+    while True:
+        for _ in range(16):
+            out = torch._scaled_mm(x, y, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+            bf = torch.mm(a, b)
+        if isinstance(out, tuple):
+            out = out[0]
+        rounds += 1
+        torch.add(pattern, rank + 1 + (rounds % 2), out=data)
+        data[0] = int(time.monotonic() - start >= duration)
+        dist.all_reduce(data)
+        valid = (data[1:] == expected[1:] + (rounds % 2) * world).all()
+        valid &= torch.isfinite(out[::64, ::64]).all() & torch.isfinite(bf[::64, ::64]).all()
+        if not valid.item():
+            raise RuntimeError(f"rank {rank} GEMM/AllReduce validation failed at step {rounds}")
+        if data[0].item() == world:
+            break
+    elapsed = time.monotonic() - start
+    dist.barrier()
+    if gpu == 0:
+        print(f"RACK_BURN node={rank // 4} ranks={world} rounds={rounds} seconds={elapsed:.3f} wrong=0", flush=True)
+    dist.destroy_process_group()
 
 
 def main():
@@ -78,25 +84,8 @@ def main():
         return 77
 
     if args.burn_seconds > 0:
-        ctx = mp.get_context("spawn")
-        q = ctx.Queue()
-        n_gpus = torch.cuda.device_count()
-        procs = [ctx.Process(target=_burn_worker, args=(g, args.burn_seconds, args.m, q))
-                 for g in range(n_gpus)]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join()
-        results = [q.get() for _ in range(len(procs)) if not q.empty()]
-        ok = len(results) == n_gpus and all(r[1] for r in results)
-        print(json.dumps({
-            "mode": "burn",
-            "gpus": n_gpus,
-            "seconds": args.burn_seconds,
-            "verified": ok,
-            "results": results,
-        }, ensure_ascii=False))
-        return 0 if ok else 1
+        rack_burn(torch, args.burn_seconds, args.m)
+        return 0
 
     device = torch.device("cuda:0")
     m, n, k = args.m, args.n, args.k
@@ -104,7 +93,10 @@ def main():
         m = n = k = 8192
     flops = 2.0 * m * n * k
 
+    a = b = None
+
     def make_runner():
+        nonlocal a, b
         if args.dtype == "bf16":
             a = torch.randn((m, k), device=device, dtype=torch.bfloat16)
             b = torch.randn((k, n), device=device, dtype=torch.bfloat16)
@@ -146,21 +138,27 @@ def main():
             print("Non-finite GEMM output detected", file=sys.stderr)
             return 1
 
-        if args.dtype in ("bf16", "fp16", "tf32", "fp32", "fp64"):
-            dt = {
-                "bf16": torch.bfloat16,
-                "fp16": torch.float16,
-                "tf32": torch.float32,
-                "fp32": torch.float32,
-                "fp64": torch.float64,
-            }[args.dtype]
-            ra = torch.eye(256, device=device, dtype=dt)
-            rb = (torch.arange(256 * 256, device=device, dtype=torch.float32).reshape(256, 256) / 65536.0)
-            rc = torch.matmul(ra, rb.to(dt)).float()
-            if (rc - rb).abs().max().item() >= 0.05:
-                print("Deterministic GEMM identity verification failed", file=sys.stderr)
-                return 1
+        # Keep the operands of the timed problem. Check dispersed entries on
+        # the CPU using full K dot products, including the quantized FP8 data.
+        def check_sample(candidate):
+            if isinstance(candidate, tuple):
+                candidate = candidate[0]
+            rows = torch.linspace(0, m - 1, min(m, 24), device=device).long()
+            cols = torch.linspace(0, n - 1, min(n, 24), device=device).long()
+            left = a.contiguous().view(torch.uint8).index_select(0, rows).view(a.dtype).float().cpu().double()
+            right = b.T.contiguous().view(torch.uint8).index_select(0, cols).view(b.dtype).float().cpu().double()
+            reference = left @ right.T
+            actual = candidate[rows[:, None], cols].cpu().double()
+            if args.dtype == "fp64":
+                reference = a[rows].cpu() @ b.T[cols].cpu().T
+            tol = {"fp64": 1e-10, "fp8": 0.012, "bf16": 0.012,
+                   "fp16": 0.004}.get(args.dtype, 0.003)
+            error = (actual - reference).abs()
+            if not torch.isfinite(error).all() or error.max() > tol * (math.sqrt(k) + reference.abs().max()):
+                raise RuntimeError(f"sample mismatch max_abs_error={error.max().item()}")
+            return error.max().item()
 
+        errors = [check_sample(out)]
         # Pre-heat GPU clocks & board power into steady boost regime before round 1
         t_end = time.monotonic() + max(0.0, args.preheat_seconds)
         while time.monotonic() < t_end:
@@ -176,7 +174,7 @@ def main():
             end = torch.cuda.Event(enable_timing=True)
             start.record()
             for _ in range(args.iters):
-                fn()
+                measured = fn()
             end.record()
             torch.cuda.synchronize(device)
             ms = start.elapsed_time(end) / args.iters
@@ -184,6 +182,7 @@ def main():
             if not math.isfinite(tflops) or tflops <= 0:
                 print("Invalid TFLOP/s measurement", file=sys.stderr)
                 return 1
+            errors.append(check_sample(measured))
             round_tflops.append(round(tflops, 2))
     except RuntimeError as exc:
         print(f"Runtime unsupported or failed: {exc}", file=sys.stderr)
@@ -197,6 +196,7 @@ def main():
         "median_tflops": round(statistics.median(round_tflops), 2),
         "max_tflops": round(max(round_tflops), 2),
         "verified": True,
+        "sample_max_abs_errors": errors,
         "gpu": torch.cuda.get_device_name(0),
     }
     print(json.dumps(payload, ensure_ascii=False))

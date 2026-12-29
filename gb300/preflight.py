@@ -20,21 +20,21 @@ from gb300 import acceptance as runner
 BUNDLE_ITEMS = [
     ("debs", "cuda-keyring", "debs/cuda-keyring_1.1-1_all.deb", True,
      "CUDA 13 Ubuntu 24.04 ARM64(SBSA) APT Keyring"),
-    ("debs", "dcgm-debs", "debs/dcgm/datacenter-gpu-manager-4-*_arm64.deb", False,
+    ("debs", "dcgm-debs", "debs/dcgm/datacenter-gpu-manager-4-*_arm64.deb", True,
      "DCGM 4.8.0-2 ARM64 宿主机离线包 (含 multinode-cuda13)"),
-    ("images", "hpc-benchmarks-img", "images/hpc-benchmarks_26.11_arm64.tar*", False,
+    ("images", "hpc-benchmarks-img", "images/hpc-benchmarks_26.11_arm64.tar*", True,
      "NGC hpc-benchmarks:26.11 linux/arm64 镜像包 (HPL-MxP / NCCL / NVSHMEM / fp64emu2)"),
-    ("images", "pytorch-img", "images/pytorch_26.*_arm64.tar*", False,
+    ("images", "pytorch-img", "images/pytorch_26.*_arm64.tar*", True,
      "NGC pytorch:26.12-py3 linux/arm64 镜像包 (16384^3 稠密 GEMM 与 CUDA 13.5 编译环境)"),
-    ("images", "dcgm-img", "images/dcgm_4.8.0-ubuntu24.04_arm64.tar*", False,
+    ("images", "dcgm-img", "images/dcgm_4.8.0-ubuntu24.04_arm64.tar*", True,
      "NGC dcgm:4.8.0-ubuntu24.04 linux/arm64 镜像包 (单托盘诊断兜底)"),
     ("sources", "nvbandwidth", "sources/nvbandwidth*.tar.gz", True,
      "NVIDIA nvbandwidth 源码包 (v1.0.0)"),
-    ("sources", "nvloom", "sources/nvloom*.tar.gz", False,
+    ("sources", "nvloom", "sources/nvloom*.tar.gz", True,
      "NVIDIA nvloom 源码包 (v2.3.0，MNNVL 并发织物压测)"),
     ("sources", "stream", "sources/STREAM*.tar.gz", True,
      "STREAM 内存带宽基准源码包"),
-    ("sources", "cutlass", "sources/cutlass*.tar.gz", False,
+    ("sources", "cutlass", "sources/cutlass*.tar.gz", True,
      "NVIDIA CUTLASS 源码包 (v4.9.1，编译 SM103a FP4 cutlass_profiler)"),
     ("sources", "gdrcopy", "sources/gdrcopy*.tar.gz", False,
      "NVIDIA GDRCopy 源码包 (v2.7，可选)"),
@@ -48,11 +48,12 @@ BUNDLE_ITEMS = [
 
 APT_EXPECTED_PKGS = (
     "fio", "stress-ng", "iperf3", "nvme-cli", "ipmitool",
-    "numactl", "perftest", "ethtool", "pciutils", "openmpi-bin",
+    "numactl", "perftest", "ethtool", "pciutils", "openmpi-bin", "gcc", "g++",
+    "cmake", "libboost-program-options-dev", "iproute2", "iputils-ping", "rdma-core", "dmidecode",
 )
 
 PROBE_SCRIPT = r'''
-hpc=$1; cutlass_bin=$2; stream_bin=$3; fma_bin=$4; nvdebug_bin=$5
+hpc=$1; cutlass_bin=$2; stream_bin=$3; nvdebug_bin=$4
 echo "HOST=$(hostname)"
 echo "ARCH=$(uname -m)"
 echo "KERNEL=$(uname -r)"
@@ -63,7 +64,7 @@ if [[ -r /etc/os-release ]]; then
 fi
 for c in nvidia-smi nvidia-imex-ctl dcgmi nvcc mpirun nvbandwidth ipmitool nvme fio \
          iperf3 ib_write_bw ib_write_lat rdma stress-ng numactl stdbuf gcc ethtool \
-         docker enroot "$cutlass_bin" "$stream_bin" "$nvdebug_bin"; do
+         ip lsblk findmnt timeout setsid taskset ping lspci dmidecode ibv_devinfo docker enroot "$cutlass_bin" "$stream_bin" "$nvdebug_bin"; do
   [[ -z "$c" ]] && continue
   if command -v "$c" >/dev/null 2>&1; then
     echo "CMD_OK=$c"
@@ -71,9 +72,6 @@ for c in nvidia-smi nvidia-imex-ctl dcgmi nvcc mpirun nvbandwidth ipmitool nvme 
     echo "CMD_MISS=$c"
   fi
 done
-if [[ -n "$fma_bin" ]] && command -v "$fma_bin" >/dev/null 2>&1; then
-  echo "CMD_OK=cpu_fma_bin"
-fi
 for f in "$hpc/hpl-mxp.sh" "$hpc/stream-gpu-test.sh" \
          "$hpc/microbenchmarks/gemm_tests.sh" \
          "$hpc/microbenchmarks/nccl_tests.sh" \
@@ -84,14 +82,29 @@ for f in "$hpc/hpl-mxp.sh" "$hpc/stream-gpu-test.sh" \
     echo "FILE_MISS=$(basename "$f")"
   fi
 done
-if compgen -G "/usr/lib*/datacenter-gpu-manager*/plugins/*/libMultinode*" >/dev/null 2>&1 || \
+if dpkg-query -W -f='${Status}' datacenter-gpu-manager-4-multinode-cuda13 2>/dev/null | grep -q 'install ok installed' || \
+   compgen -G "/usr/lib*/datacenter-gpu-manager*/plugins/*/libMultinode*" >/dev/null 2>&1 || \
    compgen -G "/usr/libexec/datacenter-gpu-manager*/plugins/*/libMultinode*" >/dev/null 2>&1 || \
    compgen -G "/usr/lib/*-linux-gnu/datacenter-gpu-manager*/plugins/*/libMultinode*" >/dev/null 2>&1; then
   echo "MULTINODE_PLUGIN=1"
 else
   echo "MULTINODE_PLUGIN=0"
 fi
-if python3 -c "import torch" >/dev/null 2>&1; then
+echo "BOOT=$(cat /proc/sys/kernel/random/boot_id)"
+[[ -c /dev/nvidia-caps-imex-channels/channel$6 ]] && echo IMEX_DEVICE=1
+for f in gpu_gemm_bench.py cpu_fma_fp64.c; do
+  [[ -r "$5/$f" ]] && echo "$f=$(sha256sum "$5/$f" | cut -d' ' -f1)"
+done
+probe_image() {
+  [[ -n "$1" ]] || return 1
+  [[ "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$1" 2>/dev/null)" == linux/arm64 ]] || return 1
+  docker run --pull=never --rm --network none --entrypoint bash "$1" -c "$2" >/dev/null 2>&1
+}
+probe_image "$7" 'cd /workspace && test -x hpl-mxp.sh && test -x stream-gpu-test.sh &&
+    test -x microbenchmarks/gemm_tests.sh && test -x microbenchmarks/nccl_tests.sh &&
+    test -x microbenchmarks/nvshmem_device_tests.sh && command -v mpirun' && echo HPC_IMAGE=1
+probe_image "$8" 'python3 -B -c "import torch; assert torch.distributed.is_nccl_available() and hasattr(torch, \"_scaled_mm\")"' && echo TORCH_IMAGE=1
+if python3 -B -c 'import torch; assert torch.distributed.is_nccl_available() and hasattr(torch, "_scaled_mm")' >/dev/null 2>&1; then
   echo "PYTORCH=1"
 else
   echo "PYTORCH=0"
@@ -160,45 +173,57 @@ def check_bundle(bundle_dir: Path, verify_hash: bool = False):
             "description": desc,
         })
 
-    # Either DCGM host debs OR NGC hpc-benchmarks ARM64 image satisfies core deliverable check
-    report["hpc_deliverable_ok"] = bool({"dcgm-debs", "hpc-benchmarks-img"} & found_keys)
+    report["hpc_deliverable_ok"] = "hpc-benchmarks-img" in found_keys
+    downloader = (REPO_ROOT/"scripts/download_offline_deps.sh").read_text(encoding="utf-8")
+    required_dcgm = set(re.findall(r'^\s+"(datacenter-gpu-manager-4-[\w.-]+_arm64\.deb)"$', downloader, re.M))
+    report["dcgm_missing"] = sorted(required_dcgm - {
+        p.name for p in (bundle_dir/"debs/dcgm").glob("*_arm64.deb") if p.stat().st_size > 0})
 
     apt_dir = bundle_dir / "apt_arm64"
     apt_files = sorted(apt_dir.glob("*.deb")) if apt_dir.is_dir() else []
     report["apt_debs_count"] = len(apt_files)
     for pkg in APT_EXPECTED_PKGS:
-        if any(f.name.startswith(pkg + "_") for f in apt_files):
+        if any(f.name.startswith(pkg + "_") and f.name.endswith(("_all.deb", "_arm64.deb"))
+               and f.stat().st_size for f in apt_files):
             report["apt_matched"].append(pkg)
         else:
             report["apt_missing"].append(pkg)
 
     sums_file = bundle_dir / "SHA256SUMS"
-    if verify_hash and sums_file.is_file():
+    if verify_hash:
         bad = []
-        for line in sums_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
+        pending = {p.relative_to(bundle_dir).as_posix() for folder in ("debs", "apt_arm64", "images", "sources")
+                   for p in (bundle_dir/folder).rglob("*") if p.is_file()}
+        pending.add("install_on_gb300.sh")
+        if not sums_file.is_file():
+            bad.append("缺少 SHA256SUMS")
+        for line in sums_file.read_text(encoding="utf-8").splitlines() if sums_file.is_file() else ():
+            match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *](.+)", line)
+            if not match:
+                bad.append("清单行格式无效")
                 continue
-            parts = line.split(None, 1)
-            if len(parts) != 2:
-                continue
-            expected_hash, rel = parts[0].lower(), parts[1].lstrip("*./")
+            expected_hash, rel = match[1].lower(), match[2].removeprefix("./")
             target = bundle_dir / rel
-            if not target.is_file():
-                bad.append(f"缺失:{rel}")
+            if (rel not in pending or not target.is_file() or target.is_symlink()
+                    or not target.resolve().is_relative_to(bundle_dir.resolve())):
+                bad.append(f"路径无效或重复:{rel}")
                 continue
+            pending.remove(rel)
             h = hashlib.sha256()
             with target.open("rb") as f:
                 for chunk in iter(lambda: f.read(1024 * 1024), b""):
                     h.update(chunk)
             if h.hexdigest().lower() != expected_hash:
                 bad.append(f"校验不符:{rel}")
+        bad.extend(f"未校验:{rel}" for rel in sorted(pending))
         report["sha256_ok"] = len(bad) == 0
         report["sha256_errors"] = bad
 
     req_ok = all(it["present"] for it in report["items"] if it["required"])
     hash_ok = report["sha256_ok"] is not False
-    report["ready"] = req_ok and report["hpc_deliverable_ok"] and hash_ok
+    report["ready"] = (req_ok and report["hpc_deliverable_ok"] and hash_ok and bool(required_dcgm)
+                       and not report["dcgm_missing"] and not report["apt_missing"]
+                       and (bundle_dir / "install_on_gb300.sh").is_file())
     return report
 
 
@@ -223,12 +248,15 @@ def _parse_kv_output(text):
 def probe_host(host, user, local, hpc, site):
     cmd = ["bash", "-c", PROBE_SCRIPT, "probe", hpc,
            site["cutlass_bin"], site["stream_bin"],
-           site.get("cpu_fma_bin", ""), os.environ.get("NVDEBUG_BIN", "nvdebug")]
+           os.environ.get("NVDEBUG_BIN", "nvdebug"),
+           str(REPO_ROOT/"tools"), str(site["imex_channel"]),
+           site["hpc_image"] or os.environ.get("GB300_HPC_IMAGE", ""),
+           site["pytorch_image"] or os.environ.get("GB300_PYTORCH_IMAGE", "")]
     if not local:
-        cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+        cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                "-o", "ConnectTimeout=8", f"{user}@{host}", shlex.join(cmd)]
     try:
-        res = sp.run(cmd, capture_output=True, text=True, timeout=20)
+        res = sp.run(cmd, capture_output=True, text=True, timeout=90)
         if res.returncode != 0:
             return {"host": host, "reachable": False, "error": (res.stderr or res.stdout).strip()[:160]}
         parsed = _parse_kv_output(res.stdout)
@@ -240,123 +268,63 @@ def probe_host(host, user, local, hpc, site):
 
 
 def evaluate_modules(probes, site):
-    """Determine per-module readiness across probed hosts."""
+    from gb300 import disks, extras, power, rack
     online = [p for p in probes if p.get("reachable")]
-    if not online:
-        return {m: ("BLOCKED", "无可达计算托盘") for m in runner.MODULES}
+    if (len(online) != site["trays"] or len(probes) != len(online)
+            or len({p.get("BOOT") for p in online if p.get("BOOT")}) != site["trays"]):
+        return {m: ("BLOCKED", "托盘数量、连通性或启动 ID 不符合清单") for m in runner.MODULES}
+    missing = {m[:2]: set() for m in runner.MODULES}
 
-    def all_have_cmd(c):
-        return all(c in p["cmds"] for p in online)
+    def require(mods, cond, item):
+        if not cond:
+            for m in mods.split():
+                missing[m].add(item)
 
-    def all_have_file(f):
-        return all(f in p["files"] for p in online)
-
-    has_container = any("docker" in p["cmds"] or "enroot" in p["cmds"] for p in online)
-    hpc_ok = all_have_file("hpl-mxp.sh") and all_have_file("nccl_tests.sh") and all_have_file("gemm_tests.sh")
-    gemm_dense_ok = all_have_cmd(site["cutlass_bin"]) or all(p.get("PYTORCH") == "1" for p in online)
-    fma_ok = all_have_cmd("gcc") or all_have_cmd("cpu_fma_bin")
-    multinode_ok = site["trays"] == 1 or all(p.get("MULTINODE_PLUGIN") == "1" for p in online)
-
-    status = {}
-    # 00_env
-    miss_00 = [c for c in ("nvidia-smi", "lspci") if not all_have_cmd(c) and c != "lspci"]
-    if not all_have_cmd("nvidia-smi"):
-        status["00_env"] = ("BLOCKED", "缺少 nvidia-smi（GPU 驱动未就绪）")
-    else:
-        notes = []
-        if not all_have_cmd("dcgmi"):
-            notes.append("无 dcgmi(将 SKIP)")
-        if not all_have_cmd("nvcc"):
-            notes.append("无 nvcc(将 SKIP)")
-        if site["trays"] > 1 and not all_have_cmd("nvidia-imex-ctl"):
-            status["00_env"] = ("BLOCKED", "多托盘模式缺少 nvidia-imex-ctl")
-        else:
-            status["00_env"] = ("READY", "就绪" + (f"（{', '.join(notes)}）" if notes else ""))
-
-    # 01_gpu
-    if not all_have_cmd("nvidia-smi"):
-        status["01_gpu"] = ("BLOCKED", "缺少 nvidia-smi")
-    else:
-        notes = []
-        if not all_have_cmd("dcgmi"):
-            notes.append("dcgmi 未装(容器或 SKIP)")
-        if not all_have_cmd("nvbandwidth"):
-            notes.append("nvbandwidth 未装")
-        if not hpc_ok:
-            notes.append("裸机 HPC-Benchmarks 未就位" + ("(可用容器运行)" if has_container else "(将 SKIP)"))
-        if not gemm_dense_ok:
-            notes.append("无 cutlass_profiler/PyTorch(稠密 GEMM 将 SKIP)")
-        status["01_gpu"] = ("READY", "就绪" + (f"（{'; '.join(notes)}）" if notes else "（全满配）"))
-
-    # 02_comm_nvlink
-    if not all_have_cmd("nvidia-smi"):
-        status["02_comm_nvlink"] = ("BLOCKED", "缺少 nvidia-smi")
-    elif site["trays"] > 1 and (not all_have_cmd("dcgmi") or not multinode_ok):
-        status["02_comm_nvlink"] = ("PARTIAL", "缺少 DCGM 多节点插件(mndiag/nvloom 将受影响)")
-    else:
-        notes = []
-        if not hpc_ok:
-            notes.append("裸机 NCCL/NVSHMEM 脚本未就位" + ("(可用容器)" if has_container else "(将 SKIP)"))
-        status["02_comm_nvlink"] = ("READY", "就绪" + (f"（{'; '.join(notes)}）" if notes else "（全满配）"))
-
-    # 03_power & 04_burnin_12h
-    for mod in ("03_power", "04_burnin_12h"):
-        if not all_have_cmd("dcgmi"):
-            status[mod] = ("PARTIAL" if has_container else "BLOCKED",
-                           "宿主机无 dcgmi" + ("（可通过 DCGM 容器运行）" if has_container else "（需安装 DCGM）"))
-        elif site["trays"] > 1 and not multinode_ok:
-            status[mod] = ("BLOCKED", "多托盘压测需安装 datacenter-gpu-manager-4-multinode-cuda13")
-        else:
-            notes = []
-            if not all_have_cmd("ipmitool"):
-                notes.append("无 ipmitool(BMC SDR 将 SKIP)")
-            if not site["meters"] and not os.environ.get("POWER_SHELF_IP"):
-                notes.append("未配 meters(机柜功率/液冷将 SKIP)")
-            status[mod] = ("READY", "就绪" + (f"（{'; '.join(notes)}）" if notes else "（全满配）"))
-
-    # 05_cpu
-    if not all_have_cmd("stress-ng"):
-        status["05_cpu"] = ("PARTIAL" if has_container else "BLOCKED",
-                            "缺少 stress-ng" + ("（可用工具容器）" if has_container else ""))
-    else:
-        status["05_cpu"] = ("READY", "就绪" + ("" if fma_ok else "（无 gcc，单核 FMA 将 SKIP）"))
-
-    # 06_memory
-    if not all_have_cmd("stress-ng") and not all_have_cmd(site["stream_bin"]):
-        status["06_memory"] = ("PARTIAL" if has_container else "BLOCKED",
-                               "缺少 stream 与 stress-ng" + ("（可用工具容器）" if has_container else ""))
-    else:
-        notes = []
-        if not all_have_cmd(site["stream_bin"]):
-            notes.append(f"无 {site['stream_bin']}(STREAM 将 SKIP)")
-        if not all_have_cmd("numactl"):
-            notes.append("无 numactl(分路 STREAM 将 SKIP)")
-        status["06_memory"] = ("READY", "就绪" + (f"（{'; '.join(notes)}）" if notes else "（全满配）"))
-
-    # 07_storage
-    notes_07 = []
-    if not all_have_cmd("nvme"):
-        notes_07.append("无 nvme-cli")
-    if not all_have_cmd("fio"):
-        notes_07.append("无 fio")
-    if not site["fio_dir"] and not site.get("fio_dirs"):
-        notes_07.append("未配置 fio_dirs(仅测 SMART，fio 将 SKIP)")
-    status["07_storage"] = ("READY", "就绪" + (f"（{'; '.join(notes_07)}）" if notes_07 else "（全满配）"))
-
-    # 08_network
-    notes_08 = []
-    if not site["network"]:
-        notes_08.append("未配置 network 测试地址(仅做网卡清点，流量压测将 SKIP)")
-    else:
-        if any(r.get("kind") == "tcp" for r in site["network"]) and not all_have_cmd("iperf3"):
-            notes_08.append("缺少 iperf3")
-        if any(r.get("kind") == "rdma" for r in site["network"]) and not all_have_cmd("ib_write_bw"):
-            notes_08.append("缺少 perftest(ib_write_bw)")
-    status["08_network"] = ("READY", "就绪" + (f"（{'; '.join(notes_08)}）" if notes_08 else "（全满配）"))
-
-    # 09_recovery
-    status["09_recovery"] = status["00_env"]
-    return status
+    for p in online:
+        cmds = p["cmds"]
+        require("00 01 02 03 04 08 09", "nvidia-smi" in cmds and
+                p.get("GPU_COUNT") == str(site["gpus_per_tray"]), "GPU 数量/驱动")
+        require("00 01 02 03 04 05 06 07 08 09", p.get("ARCH") == "aarch64" and
+                p.get("PAGESIZE") == str(site["page_size"]), "架构/页大小")
+        require("00 01 02 03 04 09", p.get("IMEX_DEVICE") == "1" and
+                all(p["services"].get(s) == "active" for s in ("nvidia-imex", "nvidia-dcgm", "nvidia-persistenced"))
+                and "nvidia-imex-ctl" in cmds, "IMEX 通道/服务或 DCGM 服务")
+        require("02 03 04", p.get("MULTINODE_PLUGIN") == "1", "DCGM 多节点插件")
+        for mods, tools in (("00 01 02 03 04 09", ["dcgmi", "mpirun"]),
+                            ("00 03 04 09", ["ipmitool", "nvme", "fio", "lsblk", "findmnt"]),
+                            ("00 08 09", ["lspci", "rdma", "ip", "ibv_devinfo", "ethtool"]),
+                            ("07", ["nvme", "fio", "lsblk", "findmnt"]),
+                            ("03 04 05 06", ["stress-ng", "setsid"]),
+                            ("05 06", ["numactl"]), ("06", [site["stream_bin"]]),
+                            ("08 09", ["ping", "iperf3", "ib_write_bw", "ib_write_lat"]),
+                            ("01 02", ["nvbandwidth"])):
+            for tool in tools:
+                require(mods, tool in cmds, tool)
+        require("01 02 03 04 05 06", p.get("DMESG_READ") == "1", "dmesg 读取权限")
+        hpc = {"hpl-mxp.sh", "stream-gpu-test.sh", "gemm_tests.sh", "nccl_tests.sh",
+               "nvshmem_device_tests.sh"}
+        require("01 02 04 09", hpc <= p["files"] or (p.get("HPC_IMAGE") == "1" and
+                "hpl-mxp.sh" not in p["files"]), "完整 HPC 套件或已验证的 ARM64 镜像")
+        for mod, helper in (("05", "cpu_fma_fp64.c"), ("01 03 04", "gpu_gemm_bench.py")):
+            src = REPO_ROOT/"tools"/helper
+            require(mod, src.is_file() and p.get(helper) == hashlib.sha256(src.read_bytes()).hexdigest(),
+                    f"{helper} 路径或版本")
+        require("05", {"gcc", "taskset"} <= cmds, "FMA 编译器/绑核")
+        require("01", site["cutlass_bin"] in cmds, "FP4 CUTLASS profiler")
+        torch_key = "TORCH_IMAGE" if site["pytorch_image"] or os.environ.get("GB300_PYTORCH_IMAGE") else "PYTORCH"
+        require("03 04", p.get(torch_key) == "1", "分布式 PyTorch / FP8")
+    require("00 09", site["rack_id"] and site["power_modules"] and all(site["firmware"].get(k) for k in
+            ("bios", "bmc", "driver", "vbios", "imex", "ofed", "nvlink", "oob", "cx8", "bf3", "psu")) and
+            (site["nmx_url"] or os.access(site["rack_probe"], os.X_OK)), "管理采集与固件基线")
+    require("00", all(site["manual_evidence"].get(k) for k in rack.MANUAL_KEYS), "人工证据编号")
+    require("03 04", not power.meter_requirements(site), "功耗、液冷和冗余监控")
+    for mods, check in (("00 03 04 07 09", disks.targets), ("00 08 09", extras.network_plan)):
+        try:
+            check(site)
+        except (ValueError, KeyError, TypeError) as exc:
+            require(mods, False, str(exc))
+    return {m: ("BLOCKED", "、".join(sorted(missing[m[:2]]))) if missing[m[:2]]
+            else ("READY", "静态依赖就绪，实测仍须通过模块检查") for m in runner.MODULES}
 
 
 def run_preflight(mode="all", bundle_dir=None, force_local=False, verify_hash=False, json_out=""):
@@ -427,7 +395,7 @@ def run_preflight(mode="all", bundle_dir=None, force_local=False, verify_hash=Fa
         if not b_rep["exists"]:
             print("  - 状态             : 未发现本地 offline_bundle 目录")
             print("  - 说明             : 若被测机柜已预装软件或已导入容器镜像可忽略；如需在有网机下载离线包，请运行:")
-            print("                       bash scripts/download_offline_deps.sh --all")
+            print("                       bash scripts/download_offline_deps.sh --all-with-images")
             if mode == "bundle":
                 overall_ok = False
         else:
@@ -436,17 +404,20 @@ def run_preflight(mode="all", bundle_dir=None, force_local=False, verify_hash=Fa
                 sz = f"({it['size_human']})" if it["present"] else ""
                 print(f"  - [{tag}] {it['key']:<20} {sz:<12} {it['description']}")
             hpc_tag = "OK" if b_rep["hpc_deliverable_ok"] else "MISS"
-            print(f"  - [{hpc_tag:<4}] HPC-Benchmarks 26.11 交付物（裸机 deb 或 NGC 镜像二选一）")
+            print(f"  - [{hpc_tag:<4}] HPC-Benchmarks ARM64 镜像")
             print(f"  - [INFO] Ubuntu 24.04 ARM64 工具 deb 缓存: {b_rep['apt_debs_count']} 个包 "
                   f"(已覆盖 {len(b_rep['apt_matched'])}/{len(APT_EXPECTED_PKGS)}: {', '.join(b_rep['apt_matched']) or '无'})")
             if b_rep["sha256_ok"] is not None:
                 print(f"  - [{'OK' if b_rep['sha256_ok'] else 'FAIL'}] SHA256SUMS 完整性校验")
-            if mode == "bundle" and not b_rep["ready"]:
+            for key in ("apt_missing", "dcgm_missing", "sha256_errors"):
+                if b_rep.get(key):
+                    print(f"  - {key}: {b_rep[key]}")
+            if (mode == "bundle" or verify_hash) and not b_rep["ready"]:
                 overall_ok = False
 
     # 3. Live host / cluster probe
     if mode in ("all", "cluster") and os.name == "posix":
-        use_local = force_local or site.get("local_mode") or not hosts or is_example_hosts
+        use_local = force_local or not hosts or is_example_hosts
         targets = ["localhost"] if use_local else hosts
         scope_desc = "当前本机 (local probe)" if use_local else f"全部 {len(targets)} 台计算托盘 (SSH 并行探测)"
         print(f"\n[3] 运行环境与工具链探测 — {scope_desc}")
@@ -474,19 +445,23 @@ def run_preflight(mode="all", bundle_dir=None, force_local=False, verify_hash=Fa
             present_t = [t for t in key_tools if all(t in p["cmds"] for p in online)]
             missing_t = [t for t in key_tools if not all(t in p["cmds"] for p in online)]
             print(f"  - 已就绪命令       : {', '.join(present_t) if present_t else '无'}")
-            print(f"  - 未检出命令(可SKIP): {', '.join(missing_t) if missing_t else '全部齐全'}")
+            print(f"  - 未检出命令: {', '.join(missing_t) if missing_t else '全部齐全'}")
             hpc_files = ("hpl-mxp.sh", "gemm_tests.sh", "nccl_tests.sh", "nvshmem_device_tests.sh", "stream-gpu-test.sh")
             present_h = [f for f in hpc_files if all(f in p["files"] for p in online)]
             print(f"  - HPC-Benchmarks   : ({hpc_dir}) 已就绪 {len(present_h)}/{len(hpc_files)} 项"
                   + (f" [{', '.join(present_h)}]" if present_h else "（若使用容器镜像运行可忽略）"))
 
         mod_status = evaluate_modules(probes, site)
+        if offline or not tools_ok or not py_ok or (not force_local and
+                (any(row[0] != "READY" for row in mod_status.values()) or is_example_hosts or not hosts)):
+            overall_ok = False
         summary["modules"] = {k: {"status": v[0], "detail": v[1]} for k, v in mod_status.items()}
         print("\n[4] 10 大验收模块就绪度评估")
         for mod in runner.MODULES:
             st, detail = mod_status[mod]
             print(f"  - {mod:<16} [{st:<7}] {detail}")
     elif mode in ("all", "cluster"):
+        overall_ok = False
         print("\n[3] 当前为非 Linux 主机，跳过本地 Linux 工具链探测（请部署至主控托盘后运行检测）")
 
     print("=" * 74)

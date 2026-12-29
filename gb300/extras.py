@@ -5,9 +5,11 @@ import json
 import os
 import re
 import time
+import shlex
 from pathlib import Path
 
 from gb300 import checks as ck
+from gb300 import rack
 
 HEAD = "mut_headnode"
 
@@ -15,8 +17,12 @@ HEAD = "mut_headnode"
 def cpu_info(text, expected_cores=144, expected_sockets=2):
     fields = dict(s.split(":", 1) for s in text.splitlines() if ":" in s)
     cores, sockets = int(fields["CPU(s)"]), int(fields["Socket(s)"])
-    return ck.verdict(cores == expected_cores and sockets == expected_sockets,
-                      f"{sockets} 插槽 {cores} 逻辑 CPU（预期 {expected_sockets}/{expected_cores}）")
+    per_socket = int(fields["Core(s) per socket"])
+    threads = int(fields["Thread(s) per core"])
+    arch = fields["Architecture"].strip()
+    ok = (arch == "aarch64" and sockets == expected_sockets and threads == 1
+          and per_socket * sockets == cores == expected_cores)
+    return ck.verdict(ok, f"{arch} {sockets} 路 × {per_socket} 核，每核 {threads} 线程，共 {cores} CPU")
 
 
 def memory(text, min_gib=840):
@@ -28,11 +34,10 @@ def environment(run, recovery):
     from gb300.modules import stored, bash
     versions = {}
     nic_signatures = {}
-    cluster_uuids = set()
-    fabric_gpus = 0
+    fabric = {}
     total_active_links = 0
     def inspect(h):
-        nonlocal fabric_gpus, total_active_links
+        nonlocal total_active_links
         def version(t):
             parts = re.search(r"\b(\d+)\.(\d+)(?:\.\d+)?\b", t)
             return ck.verdict((int(parts[1]), int(parts[2])) >= (4, 7), parts[0])
@@ -56,11 +61,9 @@ def environment(run, recovery):
                 lambda s: ck.verdict(int(s) == run.site["page_size"], s.strip()))
         def check_services(t):
             states = dict(s.split("=", 1) for s in t.splitlines() if "=" in s)
-            req = ("nvidia-dcgm", "nvidia-persistenced", "nvidia-imex") if run.trays > 1 else ("nvidia-persistenced",)
+            req = ("nvidia-dcgm", "nvidia-persistenced", "nvidia-imex")
             bad = [f"{k}={states.get(k, 'missing')}" for k in req if states.get(k) != "active"]
             if bad:
-                if run.trays == 1:
-                    return "SKIP", f"单托盘常驻服务未全启 ({', '.join(bad)})"
                 return "FAIL", f"常驻服务未运行: {', '.join(bad)}"
             return "PASS", ", ".join(f"{k}={v}" for k, v in states.items())
         run.cmd(h, "services.log", bash('''
@@ -70,23 +73,13 @@ for s in nvidia-dcgm nvidia-persistenced nvidia-imex; do
     st=$(systemctl is-active "$s" 2>/dev/null || true)
     echo "$s=${st:-inactive}"
 done
-'''), check_services, allow_skip=run.trays == 1)
+'''), check_services)
         fab_raw = run.cmd(h, "fabric.xml", ["nvidia-smi", "-q", "-x"],
                           lambda s: ck.gpu_xml(s, fabric=True, gpus_per_tray=run.gpus_per_tray))
         if fab_raw:
             try:
                 f_rows = ck.gpu_xml_metrics(fab_raw)
-                with run.lock:
-                    for r in f_rows:
-                        cu = (r.get("cluster_uuid") or "").strip()
-                        has_real_cu = bool(cu and cu.upper() != "N/A" and set(cu) - {"0", "-"})
-                        if r["fabric_state"] == "Completed" and r["fabric_status"] == "Success":
-                            if run.trays == 1 or has_real_cu or not cu:
-                                fabric_gpus += 1
-                        if has_real_cu:
-                            cluster_uuids.add(cu)
-                        elif cu and not (set(cu) - {"0", "-"}):
-                            cluster_uuids.add("ZERO_UUID")
+                fabric[h] = f_rows
             except Exception:
                 pass
         links_raw = run.cmd(h, "links.log", ["nvidia-smi", "nvlink", "-s"],
@@ -99,13 +92,13 @@ done
                     per_gpu_links[g] = per_gpu_links.get(g, 0) + 1
             tray_links = sum(per_gpu_links.values())
             for g in range(run.gpus_per_tray):
-                run.metric("03_gpu_health", h, f"GPU{g}", "active_nvlinks", per_gpu_links.get(g, 0))
+                run.metric("03_gpu_health", h, f"GPU{g}", "active_nvlinks", per_gpu_links.get(g))
             run.metric("02_inventory", h, "tray", "active_nvlink_endpoints", tray_links)
             with run.lock:
                 total_active_links += tray_links
         nvme_env_raw = run.cmd(h, "nvme.json", ["nvme", "list", "-o", "json"],
                                optional=True, allow_skip=True)
-        nvme_sys_raw = run.cmd(h, "nvme_sysfs.log", bash('''
+        run.cmd(h, "nvme_sysfs.log", bash('''
 shopt -s nullglob
 ctrls=(/sys/class/nvme/nvme*)
 if (( ${#ctrls[@]} == 0 )); then echo "NO_NVME_SYSFS"; exit 0; fi
@@ -127,29 +120,6 @@ for d in "${ctrls[@]}"; do
     echo "$name | $model | $serial | $fw | $speed | x$width | $tb"
 done
 '''), optional=True, allow_skip=True)
-        e1s_n = m2_n = 0
-        if nvme_env_raw:
-            try:
-                devs = json.loads(nvme_env_raw).get("Devices", [])
-                e1s_n = sum(1 for d in devs if (d.get("PhysicalSize") or d.get("UsedBytes") or 0) / 1e12 >= 2.8)
-                m2_n = sum(1 for d in devs if 0 < (d.get("PhysicalSize") or d.get("UsedBytes") or 0) / 1e12 < 2.8)
-            except Exception:
-                pass
-        elif nvme_sys_raw and "NO_NVME_SYSFS" not in nvme_sys_raw:
-            for sline in nvme_sys_raw.splitlines():
-                sp = [x.strip() for x in sline.split("|")]
-                if len(sp) >= 7:
-                    try:
-                        cap_v = float(sp[6])
-                        if cap_v >= 2.8:
-                            e1s_n += 1
-                        elif cap_v > 0:
-                            m2_n += 1
-                    except ValueError:
-                        pass
-        if e1s_n or m2_n:
-            run.metric("02_inventory", h, "tray", "e1s_drives_detected", e1s_n)
-            run.metric("02_inventory", h, "tray", "m2_drives_detected", m2_n)
         pci_raw = run.cmd(h, "pci.log", ["lspci", "-nn"])
         run.cmd(h, "dmidecode.log", bash('''
 if [[ $EUID -eq 0 ]]; then exec dmidecode -t bios -t system;
@@ -179,7 +149,8 @@ command -v ipmitool >/dev/null 2>&1 || exit 77
 if [[ $EUID -eq 0 ]]; then exec ipmitool sel elist last 50;
 elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then exec sudo -n ipmitool sel elist last 50;
 else exec ipmitool sel elist last 50; fi
-'''), optional=True, allow_skip=True)
+'''), lambda t: ck.verdict(not re.search(r"\b(?:critical|uncorrectable|non-recoverable|thermal trip)\b", t, re.I),
+                           "BMC SEL 严重事件复核"), allow_skip=True)
         nic_fw_raw = run.cmd(h, "nic_fw.log", bash('''
 shopt -s nullglob
 devs=(/sys/class/infiniband/*)
@@ -194,7 +165,7 @@ for d in "${devs[@]}"; do
     echo "$name | fw=$fw | board=$bid | pci=$pci | rate=$rate | state=$state"
 done
 '''), optional=True, allow_skip=True)
-        run.cmd(h, "sw_versions.log", bash('''
+        run.cmd(h, "sw_versions.log", bash(r'''
 echo "arch=$(uname -m 2>/dev/null || echo N/A)"
 if command -v ofed_info >/dev/null 2>&1; then
     echo "ofed_ver=$(ofed_info -s 2>/dev/null | tr -d ':' | head -n1)"
@@ -203,6 +174,9 @@ elif command -v modinfo >/dev/null 2>&1; then
 fi
 if command -v dpkg-query >/dev/null 2>&1; then
     imv=$(dpkg-query -W -f='${Version}' nvidia-imex 2>/dev/null || true)
+    if [[ -z "$imv" ]]; then
+        imv=$(dpkg-query -W -f='${Status} ${Version}\n' 'nvidia-imex-[0-9]*' 2>/dev/null | awk '/install ok installed/ {print $4; exit}' || true)
+    fi
     [[ -n "$imv" ]] && echo "imex_ver=$imv"
 fi
 if command -v mpirun >/dev/null 2>&1; then
@@ -216,14 +190,8 @@ fi
 exit 0
 '''), optional=True, allow_skip=True)
         if pci_raw:
-            mlx_funcs = len(re.findall(r"15b3:", pci_raw, re.I))
-            cx8_pf = len(re.findall(r"(?:ConnectX-8|15b3:1023)\b", pci_raw, re.I))
-            bf3_pf = len(re.findall(r"(?:BlueField-3|15b3:a2dc)\b", pci_raw, re.I))
-            run.metric("02_inventory", h, "tray", "mellanox_pci_funcs", mlx_funcs)
-            if cx8_pf:
-                run.metric("02_inventory", h, "tray", "cx8_pci_funcs", cx8_pf)
-            if bf3_pf:
-                run.metric("02_inventory", h, "tray", "bf3_pci_funcs", bf3_pf)
+            run.metric("02_inventory", h, "tray", "mellanox_pci_funcs",
+                       sum("15b3:" in row.lower() for row in pci_raw.splitlines()))
         ib_rows = [s for s in nic_fw_raw.splitlines() if " | fw=" in s]
         if ib_rows:
             run.metric("02_inventory", h, "tray", "ib_rdma_devices", len(ib_rows))
@@ -234,7 +202,7 @@ exit 0
         dcgm_img = run.site.get("dcgm_image") or os.environ.get("GB300_DCGM_IMAGE", "")
         dcgm_cmd = (bash('if command -v dcgmi >/dev/null 2>&1; then exec dcgmi -v; '
                          'elif command -v docker >/dev/null 2>&1 && docker image inspect "$1" >/dev/null 2>&1; '
-                         'then exec docker run --rm --entrypoint bash "$1" -c "dcgmi -v"; '
+                         'then exec docker run --pull=never --rm --entrypoint bash "$1" -c "dcgmi -v"; '
                          'else exit 77; fi', dcgm_img)
                     if dcgm_img else ["dcgmi", "-v"])
         dcgm = run.cmd(h, "dcgm.log", dcgm_cmd, version, allow_skip=True)
@@ -274,95 +242,64 @@ done
         versions[h] = (osrelease, kernel, dcgm, toolkit, sorted(firmwares), bios_ver)
         run.snapshot[h] = {"boot": stored(run, h, "boot_pre.log").strip(),
                            "uuids": sorted(row[1] for row in cards if len(row) >= 2)}
+        run.snapshot[h]["fabric"] = sorted([[r.get("uuid"), r.get("cluster_uuid"), r.get("clique_id")]
+                                           for r in fabric.get(h, [])], key=str)
+        run.add(h, "fabric_identity", ck.verdict(
+            sorted(row[0] for row in run.snapshot[h]["fabric"]) == run.snapshot[h]["uuids"],
+            "Fabric XML 逐卡 UUID 对应"))
+        from gb300 import power
+        power.check_sdr(run, h, "pre")
+        rack.verify_firmware(run, h, cards, bios_ver, ib_rows)
+        from gb300 import disks
+        if disks.inventory(run, h, nvme_env_raw):
+            run.metric("02_inventory", h, "tray", "e1s_drives_detected", 2)
+            run.metric("02_inventory", h, "tray", "m2_drives_detected", 1)
+        network_identity(run, h)
     run.parallel("环境及 Fabric 巡检", inspect)
     if len(versions) == run.trays:
         run.add(HEAD, "versions", ck.verdict(all(v == versions[run.hosts[0]] for v in versions.values()),
                                              "核对 OS、内核、DCGM、CUDA、BIOS 和 VBIOS 一致性"))
-    if len(nic_signatures) == run.trays and run.trays > 1:
+    assets = [v[0] for snap in run.snapshot.values() for v in snap.get("drives", {}).values()]
+    if assets and len(set(assets)) != 3 * run.trays:
+        run.add(HEAD, "disk_serials", ("FAIL", "跨托盘 NVMe 序列号重复或不全"))
+    if len(nic_signatures) != run.trays:
+        run.add(HEAD, "nic_inventory", ("INCOMPLETE", "缺少网卡固件清单"))
+    if len(nic_signatures) == run.trays:
         first_sig = nic_signatures[run.hosts[0]]
         run.add(HEAD, "nic_consistency", ck.verdict(
             all(sig == first_sig for sig in nic_signatures.values()),
-            f"各托盘 RDMA 网卡数量({first_sig[0]})与固件({first_sig[1]})一致性"), optional=True)
-    if fabric_gpus > 0 or cluster_uuids:
-        real_uuids = cluster_uuids - {"ZERO_UUID"}
-        has_zero = "ZERO_UUID" in cluster_uuids
-        run.metric("02_inventory", HEAD, "rack", "total_active_nvlink_endpoints", total_active_links)
-        if run.trays > 1 and (has_zero or len(real_uuids) > 1):
-            run.metric("01_rack_joint", HEAD, "rack", "same_domain_gpus", 0)
-            run.add(HEAD, "fabric_domain",
-                    ("FAIL", f"MNNVL ClusterUUID 异常（零值域={has_zero}，不同域数={len(real_uuids)}）"))
-        elif len(real_uuids) == 1 and not has_zero:
-            run.metric("01_rack_joint", HEAD, "rack", "same_domain_gpus", fabric_gpus)
-            run.add(HEAD, "fabric_domain", ("PASS", f"{fabric_gpus} 卡处于同一 Fabric 域 {next(iter(real_uuids))}"))
-        elif run.trays == 1 and has_zero and not real_uuids:
-            run.add(HEAD, "fabric_domain", ("SKIP", "单节点无跨托盘 MNNVL ClusterUUID"), optional=True)
-        else:
-            run.metric("01_rack_joint", HEAD, "rack", "same_domain_gpus", fabric_gpus)
-    if run.trays > 1:
-        raw_imex = run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"], lambda t: ck.imex(t, run.hosts))
-        if raw_imex and ck.imex(raw_imex, run.hosts)[0] == "PASS":
-            run.metric("01_rack_joint", HEAD, "rack", "imex_ready_trays", len(run.hosts))
-    else:
-        run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"],
-                lambda t: ck.imex(t, run.hosts), optional=True, allow_skip=True)
+            f"各托盘 RDMA 网卡数量({first_sig[0]})与固件({first_sig[1]})一致性"), optional=False)
+    run.metric("02_inventory", HEAD, "rack", "total_active_nvlink_endpoints", total_active_links)
+    result = rack.domain([row for rows in fabric.values() for row in rows], run.total_gpus)
+    run.add(HEAD, "fabric_domain", result)
+    if result[0] == "PASS":
+        run.metric("01_rack_joint", HEAD, "rack", "same_domain_gpus", run.total_gpus)
+    raw_imex = run.cmd(HEAD, "imex_nodes.log", ["nvidia-imex-ctl", "-N"], lambda t: ck.imex(t, run.hosts))
+    if raw_imex and ck.imex(raw_imex, run.hosts)[0] == "PASS":
+        run.metric("01_rack_joint", HEAD, "rack", "imex_ready_trays", len(run.hosts))
     switches = run.site["switches"]
-    nmx_url = run.site.get("nmx_url", "")
-    if not switches and not nmx_url:
-        run.add(HEAD, "NVSwitch", ("SKIP", "未配置 9 台交换托盘或 NMX 地址，需另行检查"), optional=True)
-    else:
-        if switches:
-            if len(set(switches)) != 9 or not all(re.fullmatch(r"[a-zA-Z0-9_.-]+", s) for s in switches):
-                run.add(HEAD, "NVSwitch", ("INCOMPLETE", "需要 9 台唯一交换托盘"))
-            else:
-                sw_ok = 0
-                for host in switches:
-                    run.cmd(HEAD, f"{host}_version.log", run.ssh(host, ["nv", "show", "system", "version"]))
-                    h_out = run.cmd(HEAD, f"{host}_health.log",
-                                    run.ssh(host, ["nv", "show", "system", "health"]),
-                                    ck.nvswitch_health)
-                    run.cmd(HEAD, f"{host}_platform.log", run.ssh(host, ["nv", "show", "platform"]),
-                            optional=True, allow_skip=True)
-                    if h_out and ck.nvswitch_health(h_out)[0] == "PASS":
-                        sw_ok += 1
-                run.metric("02_inventory", HEAD, "rack", "nvswitch_trays_healthy", sw_ok)
-        if nmx_url:
-            from gb300 import power as pwr
-            try:
-                doc = pwr.sample({"url": nmx_url, "fields": {"raw": ""}, "use_auth": True},
-                                 run.site["ca_file"]) if False else None
-                # Simple HTTPS reachability & JSON health check on NMX endpoint
-                from urllib.parse import urlsplit
-                import http.client, ssl, base64
-                u = urlsplit(nmx_url)
-                headers = {"Accept": "application/json"}
-                if os.environ.get("REDFISH_USER"):
-                    cred = os.environ["REDFISH_USER"] + ":" + os.environ.get("REDFISH_PASS", "")
-                    headers["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
-                conn = http.client.HTTPSConnection(
-                    u.hostname, u.port, timeout=10,
-                    context=ssl.create_default_context(cafile=run.site["ca_file"] or None))
-                try:
-                    conn.request("GET", u.path or "/", headers=headers)
-                    resp = conn.getresponse()
-                    body = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
-                    (run.head / "nmx_health.json").write_text(body, encoding="utf-8")
-                    run.add(HEAD, "nmx_health.json",
-                            ck.verdict(resp.status == 200, f"NMX HTTP {resp.status}"),
-                            evidence="nmx_health.json", optional=True)
-                finally:
-                    conn.close()
-            except Exception as exc:
-                run.add(HEAD, "nmx_health.json", ("ERROR", f"NMX 查询异常 {exc}"), optional=True)
+    if switches:
+        if len(set(switches)) != 9 or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", s) for s in switches):
+            run.add(HEAD, "NVSwitch", ("INCOMPLETE", "需要 9 台唯一交换托盘"))
+        else:
+            for host in switches:
+                run.cmd(HEAD, f"{host}_version.log", run.ssh(host, ["nv", "show", "system", "version"]),
+                        lambda t: ck.verdict(bool(run.site["firmware"].get("nvlink")) and
+                                             run.site["firmware"]["nvlink"] in t, "NVOS 版本核对"))
+                run.cmd(HEAD, f"{host}_health.log", run.ssh(host, ["nv", "show", "system", "health"]),
+                        ck.nvswitch_health)
+                run.cmd(HEAD, f"{host}_platform.log", run.ssh(host, ["nv", "show", "platform"]))
+    rack.inspect_devices(run)
+    if not recovery:
+        missing = [k for k in rack.MANUAL_KEYS
+                   if not isinstance(run.site["manual_evidence"].get(k), str)
+                   or run.site["manual_evidence"][k].strip().lower() in ("", "n/a", "todo", "待填", "none")]
+        run.add(HEAD, "physical_evidence", ("INCOMPLETE" if missing else "PASS",
+                                            f"现场人工凭证编号缺失 {missing}，签收前须复核原件"))
     if recovery:
         prior = run.site["baseline"]
         if not prior:
-            candidates = (
-                list(run.session_dir.glob("*00_env*/run_data.json"))
-                + list(run.report.glob("session_*/*00_env*/run_data.json"))
-                + list(run.report.glob("00_env*/run_data.json"))
-                + list(run.report.glob("00_env/gb300_00_env_*.json"))
-                + list(run.report.glob("gb300_00_env_*.json"))
-            )
+            candidates = list(run.session_dir.glob("00_env*/run_data.json"))
             choices = sorted({p.resolve() for p in candidates if p.is_file()},
                              key=lambda p: (p.stat().st_mtime_ns, str(p)))
             if not choices:
@@ -373,6 +310,10 @@ done
         if set(baseline["snapshot"]) != set(run.hosts):
             run.add(HEAD, "baseline", ("INCOMPLETE", "基线托盘与本次清单不匹配"))
             return
+        if (baseline.get("module") != "00_env" or baseline.get("status") != "PASS"
+                         or baseline.get("site", {}).get("rack_id") != run.site["rack_id"]):
+            run.add(HEAD, "baseline", ("INCOMPLETE", "需要同柜通过的 00 原始基线"))
+            return
         recovered_trays = 0
         for host, now in run.snapshot.items():
             old = baseline["snapshot"][host]
@@ -381,18 +322,70 @@ done
             run.add(host, "reboot", ("PASS" if rb_ok else "INCOMPLETE",
                                      f"启动 ID 变化检查，基线 {baseline['run']}"))
             run.add(host, "gpu_recovery", ck.verdict(gpu_ok, "重启前后 GPU UUID 一致性"))
-            if rb_ok and gpu_ok:
+            keys = ("nics", "drives", "firmware", "fabric", "rack_serials", "port_map")
+            changed = [k for k in keys if json.dumps(old.get(k), sort_keys=True) != json.dumps(now.get(k), sort_keys=True)]
+            run.add(host, "device_recovery", ck.verdict(not changed, f"重启前后设备或固件变化 {changed}"))
+            if rb_ok and gpu_ok and not changed:
                 recovered_trays += 1
-        run.metric("05_power_burnin", HEAD, "rack", "recovered_compute_trays", recovered_trays)
+        if run.status() == "PASS":
+            from gb300 import modules
+            run.parallel("恢复后确认空闲", lambda h: run.cmd(h, "idle.log",
+                         ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], ck.idle))
+            if run.status() == "PASS":
+                modules.burnin_verify(run)
+                if run.status() == "PASS":
+                    run.parallel("恢复后 NVMe 只读复验", lambda h: storage(run, h, recovery=True))
+                if run.status() == "PASS":
+                    network(run)
+        if run.status() == "PASS":
+            run.metric("05_power_burnin", HEAD, "rack", "recovered_compute_trays", recovered_trays)
 
 
-def _edac_ue_total(text):
-    total = 0
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[-1].isdigit():
-            total += int(parts[-1])
-    return total
+def record_edac(run, host, before, after, burn=False):
+    def parse(text):
+        counts = {}
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) != 2 or not parts[1].isdigit() or parts[0] in counts:
+                return {}
+            counts[parts[0]] = int(parts[1])
+        return counts
+    pre, post = parse(before), parse(after)
+    if not pre or pre.keys() != post.keys() or any(post[k] < v for k, v in pre.items()):
+        run.add(host, "EDAC_UE", ("INCOMPLETE", "EDAC 控制器缺失、不可读或计数回退"))
+        return
+    delta = sum(post[k] - v for k, v in pre.items())
+    run.add(host, "EDAC_UE", ck.verdict(delta == 0, f"EDAC 内存 UE 增量 {delta}"))
+    run.metric("05_power_burnin" if burn else "09_cpu_memory", host, "tray",
+               "burnin_edac_ue_delta" if burn else "edac_ue_delta", delta)
+
+
+def core_results(run, h, nodes, text, fma_values):
+    single, sep, full = text.partition("=== all ===")
+    if not sep:
+        return "INCOMPLETE", "缺少逐核并发结果"
+    pattern = r"(?m)^core=(\d+) verified=1 .*elapsed_s=([\d.]+).*fp64_fma_gops=([\d.]+)"
+    owners = {c: node for node, (cores, _) in nodes.items() for c in cores}
+    bad = []
+    for raw, expected, seconds in ((single, {nodes[n][0][0] for n in nodes}, 5), (full, set(range(144)), 30)):
+        rows = re.findall(pattern, raw)
+        seen = {int(row[0]) for row in rows}
+        if seen != expected or len(rows) != len(expected):
+            return "INCOMPLETE", f"逐核编号缺失 {sorted(expected-seen)} 或重复"
+        for idx, elapsed, rate in rows:
+            core = int(idx)
+            sock = owners[core]
+            val = ck.number(rate, True)
+            if float(elapsed) < seconds:
+                return "INCOMPLETE", f"核 {core} 未跑满 {seconds} 秒"
+            if seconds == 5:
+                fma_values[f"{h}/CPU{sock}"] = val
+                run.metric("09_cpu_memory", h, f"CPU{sock}", "single_core_fp64_fma_gops", val, "Gop/s")
+                if val < run.site["minima"]["fma"]:
+                    bad.append(core)
+            else:
+                run.metric("09_cpu_memory", h, f"CPU{sock}/core{core}", "core_fp64_fma_gops", val, "Gop/s")
+    return ck.verdict(not bad, f"双路、144 核绑定和计算校验完成，单核峰值偏低 {bad}")
 
 
 def host_stress(run, h, cpu, values, fma_values=None):
@@ -414,6 +407,15 @@ def host_stress(run, h, cpu, values, fma_values=None):
         if mm:
             run.metric("09_cpu_memory", h, "tray", "mem_total_gib", round(int(mm[1]) / 2**20, 2), "GiB")
     numa_raw = run.cmd(h, "numa.log", ["numactl", "--hardware"], allow_skip=True)
+    nodes = rack.numa_nodes(numa_raw)
+    ok = set(nodes) == {0, 1} and {i for cpus, _ in nodes.values() for i in cpus} == set(range(144))
+    for node, (cpus, size) in nodes.items():
+        ok &= len(cpus) == 72 and size >= run.site["mem_min_gib"] / 2
+        run.metric("09_cpu_memory", h, f"CPU{node}", "node_cores", len(cpus))
+        run.metric("09_cpu_memory", h, f"CPU{node}", "node_memory_gib", size, "GiB")
+    run.add(h, "numa", ck.verdict(ok, f"CPU NUMA 逐路核数/可见 GiB {[(i,len(v[0]),v[1]) for i,v in nodes.items()]}"))
+    if not ok or run.status(h) in ("FAIL", "ERROR", "INCOMPLETE"):
+        return
     edac_pre = run.cmd(h, "edac_pre.log", bash('''
 shopt -s nullglob
 files=(/sys/devices/system/edac/mc/mc*/ue_count)
@@ -425,36 +427,25 @@ for f in "${files[@]}"; do echo "$f $(cat "$f")"; done
     # Sheet 09: Per-socket single-core FP64 FMA throughput (CPU module)
     if cpu:
         fma_src = str(run.script_dir / "tools" / "cpu_fma_fp64.c")
-        fma_bin = run.site.get("cpu_fma_bin") or ""
-        node_cpus = {}
-        for m in re.finditer(r"node\s+(\d+)\s+cpus:\s*([\d\s]+)", numa_raw):
-            c_list = [int(x) for x in m[2].split()]
-            if c_list:
-                node_cpus[int(m[1])] = c_list[0]
-        for s in range(sockets):
-            core_id = node_cpus.get(s, s * cores_per_socket)
-            def score_fma(t, sock=s):
-                m = re.search(r"fp64_fma_gops=([\d.]+)", t)
-                if not m:
-                    return "INCOMPLETE", "未识别 FP64 FMA Gop/s"
-                val = ck.number(m[1], True)
-                if fma_values is not None:
-                    fma_values[f"{h}/CPU{sock}"] = val
-                run.metric("09_cpu_memory", h, f"CPU{sock}", "single_core_fp64_fma_gops", val, "Gop/s")
-                return ck.threshold(val, run.site["minima"].get("fma"), "Gop/s")
-            run.cmd(h, f"cpu_fma_socket{s}.log", bash('''
-core=$1; bin=$2; src=$3
-if [[ -n "$bin" ]] && command -v "$bin" >/dev/null 2>&1; then
-    exec taskset -c "$core" "$bin" 5
-elif [[ -f "$src" ]] && command -v gcc >/dev/null 2>&1; then
-    tmpbin="/tmp/gb300_cpu_fma_$$"
-    trap 'rm -f "$tmpbin"' EXIT
-    gcc -O3 -march=native -ffp-contract=fast -funroll-loops "$src" -o "$tmpbin"
-    taskset -c "$core" "$tmpbin" 5
-else
-    exit 77
-fi
-''', str(core_id), fma_bin, fma_src), score_fma, 60, optional=True, allow_skip=True)
+        run.cmd(h, "cpu_fma.log", bash(r'''
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+gcc -O3 -march=native -ffp-contract=fast -funroll-loops "$1" -o "$tmp/fma"
+echo "=== single ==="
+taskset -c "$2" "$tmp/fma" 5
+taskset -c "$3" "$tmp/fma" 5
+echo "=== all ==="
+shift 3
+pids=()
+for core in "$@"; do
+    taskset -c "$core" "$tmp/fma" 30 &
+    pids+=("$!")
+done
+rc=0
+for p in "${pids[@]}"; do wait "$p" || rc=1; done
+exit "$rc"
+''', fma_src, str(nodes[0][0][0]), str(nodes[1][0][0]), *map(str, range(144))),
+            lambda t: core_results(run, h, nodes, t, fma_values), 120)
 
     # Sheet 09: Per-socket local STREAM Triad + optional remote STREAM Triad (Memory module)
     if not cpu:
@@ -471,7 +462,7 @@ fi
                        note=f"Copy={speeds['Copy']:.1f} Scale={speeds['Scale']:.1f} Add={speeds['Add']:.1f} MB/s")
             if record_main:
                 values[h] = triad_mbs
-            return ck.threshold(triad_mbs, run.site["minima"].get("triad") if record_main else None, "MB/s Triad")
+            return ck.threshold(triad_mbs, run.site["minima"].get("triad") if record_main else (run.site["minima"]["local_triad"] if key_name == "local_triad_gbs" else None), "MB/s Triad")
 
         tools_img = run.site.get("tools_image") or os.environ.get("GB300_TOOLS_IMAGE", "")
         stream_cmd = (bash('''
@@ -479,7 +470,7 @@ nt=$1; sbin=$2; timg=$3
 if command -v "$sbin" >/dev/null 2>&1; then
     exec env OMP_NUM_THREADS="$nt" OMP_PROC_BIND=spread "$sbin"
 elif [[ -n "$timg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$timg" >/dev/null 2>&1; then
-    exec docker run --rm --ipc=host -e OMP_NUM_THREADS="$nt" -e OMP_PROC_BIND=spread "$timg" \
+    exec docker run --pull=never --rm --ipc=host -e OMP_NUM_THREADS="$nt" -e OMP_PROC_BIND=spread "$timg" \
         bash -c 'command -v "$1" >/dev/null 2>&1 && exec "$1" || exec stream_200m || exec stream' _ "$sbin"
 else
     exit 77
@@ -490,30 +481,13 @@ fi
         run.cmd(h, "stream.log", stream_cmd,
                 lambda t: parse_stream(t, "tray_triad_gbs", True, "tray"), 900, allow_skip=True)
         for s in range(sockets):
-            # On 72-core Grace Neoverse V2 sockets, 36 spread threads often achieve higher
-            # peak LPDDR5X Triad than 72 threads due to reduced SCF mesh contention; sweep both.
             run.cmd(h, f"stream_socket{s}_local.log",
                     bash('''
 command -v numactl >/dev/null && command -v "$3" >/dev/null || exit 77
-sock=$1; full_t=$2; sbin=$3
-best_out=""
-best_triad=0
-candidates=("$full_t")
-if (( full_t >= 64 )); then
-    candidates+=("$((full_t / 2))")
-fi
-for nt in "${candidates[@]}"; do
-    out=$(OMP_NUM_THREADS="$nt" OMP_PROC_BIND=spread numactl --cpunodebind="$sock" --membind="$sock" "$sbin")
-    tr=$(printf '%s\n' "$out" | awk '/^[[:space:]]*Triad:/ {print int($2); exit}')
-    if [[ -z "$best_out" ]] || (( ${tr:-0} > best_triad )); then
-        best_triad=${tr:-0}
-        best_out="$out"
-    fi
-done
-printf '%s\n' "$best_out"
+OMP_NUM_THREADS="$2" OMP_PROC_BIND=spread numactl --cpunodebind="$1" --membind="$1" "$3"
 ''', str(s), str(cores_per_socket), run.site["stream_bin"]),
                     lambda t, sock=s: parse_stream(t, "local_triad_gbs", False, f"CPU{sock}"),
-                    900, optional=True, allow_skip=True)
+                    900, optional=False, allow_skip=True)
             if sockets > 1:
                 other = (s + 1) % sockets
                 run.cmd(h, f"stream_socket{s}_remote.log",
@@ -524,11 +498,12 @@ printf '%s\n' "$best_out"
                         900, optional=True, allow_skip=True)
 
     args = (["--cpu", "0", "--cpu-method", "matrixprod"] if cpu else
-            ["--vm", "2", "--vm-bytes", "65%", "--vm-keep"])
+            ["--vm", "36", "--vm-bytes", "80%", "--vm-keep", "--vm-method", "write64"])
     def stress(t):
         if re.search(r"failed:\s*[1-9]|metrics untrustworthy:\s*[1-9]|\bFAIL\b|unsuccessful run", t, re.I):
             return "FAIL", "stress-ng 报错或结果不可信"
-        row = re.search(r"\]\s+(?:cpu|vm)\s+\d+\s+([\d.]+)\s+[\d.]+\s+[\d.]+\s+([\d.]+)", t)
+        method = "cpu" if cpu else "vm"
+        row = re.search(r"\]\s+" + method + r"\s+\d+\s+([\d.]+)\s+[\d.]+\s+[\d.]+\s+([\d.]+)", t)
         if not row or "successful run completed" not in t or float(row[1]) < duration*0.98:
             return "INCOMPLETE", "stress-ng 无完成标志、缺少指标或时长不足"
         if cpu:
@@ -547,7 +522,7 @@ timg=$1; shift
 if command -v stress-ng >/dev/null 2>&1; then
     exec "$@"
 elif command -v docker >/dev/null 2>&1 && docker image inspect "$timg" >/dev/null 2>&1; then
-    exec docker run --rm --ipc=host "$timg" "$@"
+    exec docker run --pull=never --rm --ipc=host "$timg" "$@"
 else
     exit 77
 fi
@@ -559,46 +534,15 @@ files=(/sys/devices/system/edac/mc/mc*/ue_count)
 if (( ${#files[@]} == 0 )); then echo "NO_EDAC"; exit 0; fi
 for f in "${files[@]}"; do echo "$f $(cat "$f")"; done
 '''), optional=True)
-    if edac_pre and edac_post and "NO_EDAC" not in edac_pre and "NO_EDAC" not in edac_post:
-        delta = _edac_ue_total(edac_post) - _edac_ue_total(edac_pre)
-        run.add(h, "EDAC_UE", ck.verdict(delta == 0, f"EDAC 内存 UE 增量 {delta}"))
-        run.metric("09_cpu_memory", h, "tray", "edac_ue_delta", delta)
+    record_edac(run, h, edac_pre, edac_post)
     post = run.cmd(h, "kernel_post.log", ["dmesg"], allow_skip=True)
     if pre and post:
         run.add(h, "RAS", ck.ras_errors(pre, post))
 
 
-# Sheet 10 exact methodology:
-# - Sequential Read: 1 MiB, QD32
-# - Random Read: 4 KiB, QD64
-# - Optional authorized data-disk write: 1 MiB QD32 + CRC32C verify, 4 KiB QD64 randwrite
-FIO_READONLY = r'''
-base=$1
-[[ -d "$base" && "$base" = /* ]] || exit 2
-command -v fio >/dev/null 2>&1 || exit 77
-[[ $(df -PB1 -- "$base" | awk 'NR==2 {print $4}') -ge 8589934592 ]] || exit 3
-dir=$(mktemp -d -- "$base/gb300.XXXXXXXX")
-trap 'rm -f -- "$dir/probe"; rmdir -- "$dir"' EXIT
-fio --output-format=json --filename="$dir/probe" --ioengine=libaio --direct=1 \
-    --size=4G --group_reporting \
-    --name=read --rw=read --bs=1M --iodepth=32 \
-    --name=randread --stonewall --rw=randread --bs=4k --iodepth=64 --runtime=30 --time_based
-'''
+from gb300 import disks
 
-FIO_READWRITE = r'''
-base=$1
-[[ -d "$base" && "$base" = /* ]] || exit 2
-command -v fio >/dev/null 2>&1 || exit 77
-[[ $(df -PB1 -- "$base" | awk 'NR==2 {print $4}') -ge 8589934592 ]] || exit 3
-dir=$(mktemp -d -- "$base/gb300.XXXXXXXX")
-trap 'rm -f -- "$dir/probe"; rmdir -- "$dir"' EXIT
-fio --output-format=json --filename="$dir/probe" --ioengine=libaio --direct=1 \
-    --size=4G --group_reporting \
-    --name=write --rw=write --bs=1M --iodepth=32 --verify=crc32c --do_verify=1 \
-    --name=read --stonewall --rw=read --bs=1M --iodepth=32 \
-    --name=randread --stonewall --rw=randread --bs=4k --iodepth=64 --runtime=30 --time_based \
-    --name=randwrite --stonewall --rw=randwrite --bs=4k --iodepth=64 --runtime=30 --time_based
-'''
+FIO_READONLY, FIO_READWRITE = disks.READ, disks.WRITE
 FIO = FIO_READWRITE
 
 
@@ -627,19 +571,10 @@ def fio_result(t, minima, allow_write=True, run=None, host="", label="storage"):
     return ck.worst(states), " | ".join(results)
 
 
-def storage(run, h):
+def storage(run, h, recovery=False):
     from gb300.modules import bash
-    nvme_raw = run.cmd(h, "nvme.json", ["nvme", "list", "-o", "json"], allow_skip=True)
-    if nvme_raw:
-        try:
-            for dev in json.loads(nvme_raw).get("Devices", []):
-                p = dev.get("DevicePath", "")
-                sz = dev.get("PhysicalSize") or dev.get("UsedBytes") or 0
-                if p and sz:
-                    run.metric("10_storage", h, p, "capacity_tb", round(sz / 1e12, 3), "TB",
-                               note=str(dev.get("ModelNumber", "")).strip())
-        except Exception:
-            pass
+    raw = run.cmd(h, "nvme.json", ["nvme", "list", "-o", "json"], allow_skip=True)
+    targets = disks.inventory(run, h, raw)
     devices = run.cmd(h, "controllers.log", ["ls", "-1", "/sys/class/nvme"], allow_skip=True).split()
     controllers = [dev for dev in devices if re.fullmatch(r"nvme\d+", dev)]
     if not controllers:
@@ -655,6 +590,7 @@ for d in /sys/class/nvme/nvme*; do
     echo "$name | $speed | x$width | $model"
 done
 '''), optional=True)
+    good = set()
     for line in pcie_raw.splitlines():
         parts = [p.strip() for p in line.split("|")]
         if len(parts) >= 3:
@@ -667,6 +603,10 @@ done
             if lane_m:
                 run.metric("10_storage", h, parts[0], "pcie_lanes", int(lane_m[1]))
 
+            if gts_m and lane_m and float(gts_m[1]) == 32.0 and int(lane_m[1]) == 4:
+                good.add(parts[0])
+    run.add(h, "pcie_gen5_x4", ck.verdict(len(good) == 3 and good == set(controllers),
+                                         f"Gen5 x4 {sorted(good)}"))
     def smart(t, dev_name):
         fields = json.loads(t)
         issues = {k: int(str(fields[k]), 0) for k in ("critical_warning", "media_errors")}
@@ -678,64 +618,135 @@ done
         run.cmd(h, dev+"_smart.json", ["nvme", "smart-log", "/dev/"+dev, "-o", "json"],
                 lambda t, d=dev: smart(t, d), allow_skip=True)
 
-    targets = list(run.site.get("fio_dirs") or [])
-    if not targets and run.site["fio_dir"]:
-        targets.append({"path": run.site["fio_dir"], "label": "default",
-                        "allow_write": run.site.get("fio_allow_write", True)})
-    if not targets:
-        run.add(h, "fio", ("SKIP", "未指定测试挂载目录 fio_dir / fio_dirs"))
+    if run.status(h) != "PASS":
+        run.add(h, "fio_gate", ("INCOMPLETE", "设备、SMART 或 PCIe 前置核验未通过"))
         return
-    for idx, entry in enumerate(targets):
-        path = entry["path"]
-        label = entry.get("label") or f"vol{idx}"
-        allow_write = bool(entry.get("allow_write", True))
-        suffix = "" if len(targets) == 1 else f"_{label}"
-        run.cmd(h, f"mount{suffix}.log", ["findmnt", "-T", path])
-        script = FIO_READWRITE if allow_write else FIO_READONLY
-        run.cmd(h, f"fio{suffix}.json", bash(script, path),
-                lambda t, aw=allow_write, lb=label: fio_result(t, run.site["minima"], aw, run, h, lb),
-                1800, allow_skip=True)
+    for entry in targets:
+        path, slot, device = (entry[k] for k in ("path", "slot", "device"))
+        write = not recovery and entry.get("allow_write") is True
+        minima = dict(run.site["minima"])
+        minima.setdefault("read", 4.8e9 if slot == "D2" else 5.2e9)
+        run.cmd(h, f"mount_{slot}.log", ["findmnt", "-T", path])
+        run.cmd(h, f"fio_{slot}.json", bash(disks.WRITE if write else disks.READ, path, device, slot),
+                lambda t: fio_result(t, minima, write, run, h, device), 1800)
+
+
+def network_plan(site):
+    rails = site["network"]
+    rdma = [r for r in rails if r["kind"] == "rdma"]
+    tcp = [r for r in rails if r["kind"] == "tcp"]
+    if (len(rails) != 6 or len(rdma) != 4 or len(tcp) != 2
+            or {r.get("use_cuda") for r in rdma} != set(range(4))
+            or len({r["device"] for r in rdma}) != 4):
+        raise ValueError("需要四个不同 CX-8 设备对应 GPU0–3 和两个 BF3 端口")
+    for r in rails:
+        if (not re.fullmatch(r"mlx5_\d+", r["device"])
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", r["interface"])
+                or type(r.get("port")) is not int or r["port"] not in (1, 2)):
+            raise ValueError("device/interface/port 无效")
+        if (r["kind"] == "rdma" and type(r["use_cuda"]) is not int) or (r["kind"] == "tcp" and "use_cuda" in r):
+            raise ValueError("use_cuda 应为 GPU 序号")
+        ips = [ipaddress.ip_address(a) for a in r["addresses"]]
+        if len(ips) != 18 or len(set(ips)) != 18 or len({ip.version for ip in ips}) != 1:
+            raise ValueError("每轨需 18 个唯一的同协议族 IP")
+    expected = {f"{r['device']}:{r.get('port',1)}": 800 if r["kind"] == "rdma" else 200 for r in rails}
+    if len({ipaddress.ip_address(a) for r in rails for a in r["addresses"]}) != 108:
+        raise ValueError("不同物理端口不能共用测试 IP")
+    if len(expected) != 6 or len({r["interface"] for r in rails}) != 6:
+        raise ValueError("网络端口/接口重复")
+    return expected
+
+
+def network_identity(run, h):
+    from gb300.modules import bash
+    try:
+        network_plan(run.site)
+    except (ValueError, KeyError, TypeError) as exc:
+        run.add(h, "network_plan", ("INCOMPLETE", str(exc)))
+        return False
+    topo = run.cmd(h, "gpu_nic_topology.log", ["nvidia-smi", "topo", "-m"])
+    affinity = rack.gpu_affinity(topo)
+    ports = {}
+    for i, rail in enumerate(run.site["network"]):
+        dev, iface = rail["device"], rail["interface"]
+        port = str(rail.get("port", 1))
+        ip = rail["addresses"][run.hosts.index(h)]
+        raw = run.cmd(h, f"port_{i}.log", bash(r'''
+dev=$1; iface=$2; port=$3; ip=$4
+d=/sys/class/infiniband/$dev
+net=/sys/class/net/$iface
+[[ "$(readlink -f "$net/device")" == "$(readlink -f "$d/device")" ]] || exit 11
+rdma link show "$dev/$port" | grep -w -- "$iface" >/dev/null
+ip -o address show dev "$iface" | awk '{print $4}' | cut -d/ -f1 | grep -Fx -- "$ip" >/dev/null
+pci=$(basename "$(readlink -f "$d/device")")
+echo "$pci $(cat "$d/device/numa_node") $(cat "$d/fw_ver") $(cat "$d/ports/$port/rate" | cut -d" " -f1)"
+lspci -s "$pci" -nn
+''', dev, iface, port, ip))
+        if not raw:
+            continue
+        pci, node, fw, rate = raw.splitlines()[0].split()
+        if rail["kind"] == "rdma":
+            ok = (affinity.get(rail["use_cuda"]) == int(node) and int(node) in (0, 1)
+                  and re.search(r"ConnectX-8\b|15b3:1023\b", raw, re.I)
+                  and float(rate) == 800 and fw == run.site["firmware"].get("cx8"))
+        else:
+            ok = (re.search(r"BlueField-3\b|15b3:a2dc\b", raw, re.I)
+                  and float(rate) == 200 and fw == run.site["firmware"].get("bf3"))
+        if ok:
+            ports[f"{dev}:{port}"] = [pci, node, iface, fw, rate, rail.get("use_cuda")]
+    cx_pci = {p[0] for p in ports.values() if p[-1] is not None}
+    ok = len(ports) == 6 and len(cx_pci) == 4
+    run.snapshot.setdefault(h, {})["port_map"] = ports
+    run.metric("02_inventory", h, "tray", "cx8_devices", len(cx_pci))
+    run.add(h, "port_identity", ck.verdict(ok, f"{len(ports)}/6 端口与设备、固件、地址和 NUMA 对应"))
+    return ok
 
 
 def _ib_port_counters(run, h, tag):
     from gb300.modules import bash
-    return run.cmd(h, f"net_counters_{tag}.log", bash('''
-for p in /sys/class/infiniband/*/ports/*; do
-    [[ -d "$p" ]] || continue
-    dev=$(basename "$(dirname "$(dirname "$p")")")
-    port=$(basename "$p")
-    rate=$(cat "$p/rate" 2>/dev/null || echo "N/A")
-    state=$(cat "$p/state" 2>/dev/null || echo "N/A")
-    down=$(cat "$p/counters/link_downed" 2>/dev/null || echo "N/A")
-    fec=$(cat "$p/hw_counters/rx_pcs_symbol_err" 2>/dev/null || cat "$p/counters/symbol_error" 2>/dev/null || echo "N/A")
+    args = [f"{r['device']}:{r.get('port',1)}:{r['interface']}" for r in run.site["network"]]
+    return run.cmd(h, f"net_counters_{tag}.log", bash(r'''
+for spec in "$@"; do
+    IFS=: read -r dev port net <<< "$spec"
+    p="/sys/class/infiniband/$dev/ports/$port"
+    rate=$(cat "$p/rate" 2>/dev/null || echo N/A)
+    state=$(cat "$p/state" 2>/dev/null || echo N/A)
+    down=$(cat "$p/counters/link_downed" 2>/dev/null || cat "/sys/class/net/$net/carrier_down_count" || echo N/A)
+    fec=$(ethtool -S "$net" 2>/dev/null | awk '$1=="rx_uncorrectable_blocks_phy:" || $1=="rx_fec_uncorrectable_blocks:" {print $2; exit}' || true)
+    if [[ -z "$fec" ]]; then
+        fec=$(ethtool -I --show-fec "$net" 2>/dev/null | awk '/Uncorrectable blocks:/ {print $3; exit}' || true)
+    fi
     echo "$dev:$port | rate=$rate | state=$state | link_downed=$down | fec_err=$fec"
 done
-'''), optional=True)
+''', *args))
 
 
 def network(run):
+    try:
+        expected = network_plan(run.site)
+    except (KeyError, TypeError, ValueError) as exc:
+        run.add(HEAD, "traffic", ("INCOMPLETE", str(exc)))
+        return
+    run.parallel("核对端口、IP、GPU 到 NIC 亲和性", lambda h: network_identity(run, h))
+    if not all(len(run.snapshot.get(h, {}).get("port_map", {})) == 6 and run.status(h) == "PASS" for h in run.hosts):
+        run.add(HEAD, "traffic", ("INCOMPLETE", "端口身份未核对，未发起网络负载"))
+        return
     def links(h):
         run.cmd(h, "net.log", ["ip", "-s", "link"], allow_skip=True)
         run.cmd(h, "nic_pci.log", ["lspci", "-nn"], allow_skip=True)
         run.cmd(h, "rdma.log", ["rdma", "link", "show"], allow_skip=True)
         run.cmd(h, "ibstat.log", ["ibstat"], optional=True, allow_skip=True)
-        _ib_port_counters(run, h, "pre")
+        initial = _ib_port_counters(run, h, "pre")
+        run.add(h, "link_pre", ck.ib_counters_delta(initial, initial, expected)[0])
     run.parallel("网卡及链路清点", links)
-    if not run.site["network"]:
-        for h in run.online:
-            run.add(h, "traffic", ("SKIP", "请配置 CX-8 / BF3 的测试地址和端口"))
+    if run.status() != "PASS":
+        run.add(HEAD, "traffic", ("INCOMPLETE", "未完成链路清点"))
         return
     for i, rail in enumerate(run.site["network"]):
         kind = rail["kind"]
         ip_objs = [ipaddress.ip_address(ip) for ip in rail["addresses"]]
         ips = [str(ip) for ip in ip_objs]
         is_v6 = any(ip.version == 6 for ip in ip_objs)
-        if (len(set(ips)) != run.trays or len(ips) != run.trays
-                or len({ip.version for ip in ip_objs}) != 1 or kind not in ("tcp", "rdma")):
-            raise ValueError(f"每条测试网络需配置 {run.trays} 个同协议族唯一 IPv4/IPv6 地址及 tcp/rdma 类型")
-        if run.trays < 2:
-            run.add(HEAD, f"{kind}_{i}", ("SKIP", "单托盘无对端节点，跳过双机网络流量测试"), optional=True)
-            continue
         def ping_peer(h, i=i, ips=ips, is_v6=is_v6):
             idx = run.hosts.index(h)
             peer = idx ^ 1
@@ -781,11 +792,11 @@ def network(run):
                     else:
                         row = re.search(rf"(?m)^\s*{msg_sz}\s+\d+\s+[\d.]+\s+([\d.]+)", t)
                         if not row:
-                            row = re.search(r"(?m)^\s*\d+\s+\d+\s+[\d.]+\s+([\d.]+)", t)
+                            return "INCOMPLETE", f"未取得 {msg_sz} 字节的 RDMA 结果"
                         value = ck.number(row[1], True)
                     run.metric("08_external_network", h, f"{kind}_{i}_{'rx' if server else 'tx'}",
                                "throughput_gbps", round(value, 2), "Gb/s")
-                    return ck.threshold(value, rail.get("min_gbps"), "Gb/s")
+                    return ck.threshold(value, rail.get("min_gbps", 720 if kind == "rdma" else 180), "Gb/s")
                 run.cmd(h, f"{kind}_{i}_{'server' if server else 'client'}.log", args, score, 90,
                         allow_skip=True)
             run.parallel(f"{kind} 网络 {i} 方向 {direction}", pair)
@@ -813,66 +824,76 @@ def network(run):
                     run.metric("08_external_network", h, f"rdma_{i}_{'rx' if server else 'tx'}",
                                "rdma_8b_avg_lat_us", round(st["avg_us"], 3), "us",
                                note=f"min={st['min_us']} p99={st['p99_us']} max={st['max_us']}")
-                    return "PASS", f"8B avg={st['avg_us']:.2f}μs P99={st['p99_us']:.2f}μs"
+                    return ("PASS" if st["avg_us"] <= rail.get("max_lat_us", 10) else "FAIL"), f"8B avg={st['avg_us']:.2f}μs P99={st['p99_us']:.2f}μs"
                 run.cmd(h, f"rdma_{i}_lat_{'server' if server else 'client'}.log", args, score_lat,
-                        60, optional=True, allow_skip=True)
+                        60, optional=server, allow_skip=True)
             run.parallel(f"rdma 网络 {i} 8B 延迟", lat_pair)
-    # Multi-rail concurrent GPUDirect RDMA stress (exposes PCIe Gen6 / C2C / GPU-NIC affinity contention)
-    rdma_rails = [(idx, r) for idx, r in enumerate(run.site["network"]) if r["kind"] == "rdma"]
-    if len(rdma_rails) >= 2 and run.trays >= 2:
-        from gb300.modules import bash
-        def concurrent_rdma(h):
-            idx = run.hosts.index(h)
-            peer = idx ^ 1
-            if peer >= len(run.hosts) or run.hosts[peer] not in run.online:
-                return
-            server = idx % 2 == 0
-            if not server:
-                time.sleep(3)
-            cmds = []
-            for r_idx, rail in rdma_rails:
-                msg_sz = int(rail.get("msg_size", run.site["rdma_msg_size"]))
-                p = 18715 + r_idx
-                c = [
-                    "ib_write_bw", "-d", rail["device"], "-i", str(rail.get("port", 1)),
-                    "-p", str(p), "-D", "25", "-q", "16", "-s", str(msg_sz), "--report_gbits", "-F",
-                ]
-                if "use_cuda" in rail:
-                    c.append(f"--use_cuda={rail['use_cuda']}")
-                    if rail.get("use_cuda_dmabuf"):
-                        c.append("--use_cuda_dmabuf")
-                if "gid_index" in rail:
-                    c.extend(["-x", str(rail["gid_index"])])
+    from gb300.modules import bash
+    for kind in ("rdma", "tcp"):
+        group = [(i, r) for i, r in enumerate(run.site["network"]) if r["kind"] == kind]
+        for direction in (0, 1):
+            def concurrent(h):
+                idx = run.hosts.index(h)
+                peer = idx ^ 1
+                server = idx % 2 == direction
                 if not server:
-                    c.append(str(ipaddress.ip_address(rail["addresses"][peer])))
-                cmds.append(" ".join(c))
-            script = "command -v ib_write_bw >/dev/null 2>&1 || exit 77\npids=()\noutdir=$(mktemp -d)\ntrap 'rm -rf \"$outdir\"' EXIT\n"
-            for k, cl in enumerate(cmds):
-                script += f'{cl} > "$outdir/r{k}.log" 2>&1 &\npids+=("$!")\n'
-            script += 'rc=0\nfor p in "${pids[@]}"; do wait "$p" || rc=$?; done\n'
-            script += 'for f in "$outdir"/r*.log; do echo "=== $(basename "$f") ==="; cat "$f"; done\nexit "$rc"\n'
-            def score_conc(t):
-                bws = [ck.number(m[1], True) for m in re.finditer(r"(?m)^\s*\d+\s+\d+\s+[\d.]+\s+([\d.]+)", t)]
-                if len(bws) < len(rdma_rails):
-                    return "INCOMPLETE", f"多轨并发仅取得 {len(bws)}/{len(rdma_rails)} 轨结果"
-                tot = round(sum(bws), 2)
-                run.metric("08_external_network", h, f"all_{len(rdma_rails)}_rdma_{'rx' if server else 'tx'}",
-                           "concurrent_rdma_total_gbps", tot, "Gb/s",
-                           note=f"per_rail={[round(x, 1) for x in bws]}")
-                return "PASS", f"{len(rdma_rails)} 轨并发合计 {tot:.2f} Gb/s"
-            run.cmd(h, f"rdma_all_rails_concurrent_{'server' if server else 'client'}.log",
-                    bash(script), score_conc, 120, optional=True, allow_skip=True)
-        run.parallel(f"全部 {len(rdma_rails)} 条 RDMA 轨同向并发压测", concurrent_rdma)
+                    time.sleep(3)
+                script = 'pids=()\noutdir=$(mktemp -d)\ntrap \'rm -rf -- "$outdir"\' EXIT\n'
+                for k, (i, rail) in enumerate(group):
+                    port = str(18715 + i + 10 * direction)
+                    if kind == "rdma":
+                        cmd = ["ib_write_bw", "-d", rail["device"], "-i", str(rail.get("port", 1)),
+                               "-p", port, "-D", "25", "-q", "16", "--report_gbits", "-F",
+                               "-s", str(rail.get("msg_size", run.site["rdma_msg_size"])),
+                               f"--use_cuda={rail['use_cuda']}"]
+                        if rail.get("use_cuda_dmabuf"):
+                            cmd.append("--use_cuda_dmabuf")
+                        if "gid_index" in rail:
+                            cmd.extend(["-x", str(rail["gid_index"])])
+                        if not server:
+                            cmd.append(rail["addresses"][peer])
+                    else:
+                        cmd = ["iperf3", *(["-6"] if ":" in rail["addresses"][idx] else []), "-B", rail["addresses"][idx], "-J", "-p", port]
+                        cmd += ["-s", "-1"] if server else ["-c", rail["addresses"][peer], "-P", "8", "-t", "25"]
+                    script += f'{shlex.join(cmd)} > "$outdir/r{k}" &\npids+=("$!")\n'
+                script += ('rc=0\nfor p in "$'+'{pids[@]}"; do wait "$p" || rc=$?; done\n'
+                           'for f in "$outdir"/r*; do echo ===RAIL===; cat "$f"; done\nexit "$rc"\n')
+
+                def score_conc(t):
+                    blocks = t.split("===RAIL===")[1:]
+                    if len(blocks) != len(group):
+                        return "INCOMPLETE", "并发轨数不足"
+                    values, slow = [], []
+                    for block, (i, rail) in zip(blocks, group):
+                        if kind == "rdma":
+                            size = rail.get("msg_size", run.site["rdma_msg_size"])
+                            match = re.search(rf"(?m)^\s*{size}\s+\d+\s+[\d.]+\s+([\d.]+)", block)
+                            value = ck.number(match[1], True)
+                        else:
+                            value = ck.number(json.loads(block)["end"]["sum_received"]["bits_per_second"], True) / 1e9
+                        values.append(value)
+                        if value < rail.get("min_gbps", 720 if kind == "rdma" else 180):
+                            slow.append(i)
+                    total = sum(values)
+                    floor = (3200 if kind == "rdma" else 400) * run.site["network_aggregate_ratio"]
+                    run.metric("08_external_network", h, f"all_{len(group)}_{kind}_{'rx' if server else 'tx'}",
+                               f"concurrent_{kind}_total_gbps", round(total, 2), "Gb/s", note=str(values))
+                    return ck.verdict(not slow and total >= floor,
+                                      f"合计 {total:.2f}/{floor:.2f} Gb/s，低速轨 {slow}")
+
+                run.cmd(h, f"{kind}_concurrent_{direction}.log", bash(script), score_conc, 120)
+            run.parallel(f"{kind} 多轨并发方向 {direction}", concurrent)
 
     # Optional 72-GPU Scale-Out NCCL over external CX-8 RDMA fabric (disabling NVLink P2P/SHM/NVLS)
-    if run.site.get("scaleout_nccl") and run.trays >= 2:
-        from gb300.modules import mpi
+    if run.site.get("scaleout_nccl"):
+        from gb300.modules import mpi, _hpc_wrap
         so_args = mpi(run, "microbenchmarks/nccl_tests.sh",
                       ["--op", "allreduce", "--test-params", "-b 8M -e 2G -f 2 -g 1 -c 1"],
                       run.total_gpus, with_gpu_affinity=False)
         so_args[1:1] = [
             "-x", "NCCL_P2P_DISABLE=1", "-x", "NCCL_SHM_DISABLE=1",
-            "-x", "NCCL_NVLS_ENABLE=0", "-x", "NCCL_IB_DISABLE=0",
+            "-x", "NCCL_NVLS_ENABLE=0", "-x", "NCCL_MNNVL_ENABLE=0", "-x", "NCCL_NET=IB",
+            "-x", "NCCL_IB_HCA==" + ",".join(r["device"] for r in run.site["network"] if r["kind"] == "rdma"),
         ]
         def score_so(t):
             rows = ck.nccl_table(t)
@@ -882,7 +903,7 @@ def network(run):
             run.metric("08_external_network", HEAD, "rack_cx8_nccl",
                        "scaleout_rdma_nccl_allreduce_gbs", round(peak, 2), "GB/s")
             return "PASS", f"跨机 CX-8 RDMA AllReduce #wrong=0，峰值 {peak:.1f} GB/s"
-        run.cmd(HEAD, f"net_scaleout_nccl_{run.total_gpus}_allreduce.log", so_args,
+        run.cmd(HEAD, f"net_scaleout_nccl_{run.total_gpus}_allreduce.log", _hpc_wrap(run, so_args, run.total_gpus),
                 score_so, 1800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
                 optional=True, allow_skip=True)
 
@@ -890,14 +911,15 @@ def network(run):
         from gb300.modules import stored
         post_raw = _ib_port_counters(run, h, "post")
         pre_raw = stored(run, h, "net_counters_pre.log")
-        verdict_res, port_rows = ck.ib_counters_delta(pre_raw, post_raw)
-        run.add(h, "net_counters_delta", verdict_res, optional=verdict_res[0] == "SKIP")
+        verdict_res, port_rows = ck.ib_counters_delta(pre_raw, post_raw, expected)
+        run.add(h, "net_counters_delta", verdict_res, optional=False)
         for pr in port_rows:
             if pr["rate_gbps"] is not None:
                 run.metric("08_external_network", h, pr["port"], "negotiated_rate_gbps",
                            pr["rate_gbps"], "Gb/s", note=pr["state"])
-            run.metric("08_external_network", h, pr["port"], "link_downed_delta", pr["link_downed_delta"])
-            run.metric("08_external_network", h, pr["port"], "fec_err_delta", pr["fec_err_delta"])
+            for key in ("link_downed_delta", "fec_err_delta"):
+                if key in pr:
+                    run.metric("08_external_network", h, pr["port"], key, pr[key])
     run.parallel("采集测后网卡误码与掉链计数", check_ib_delta)
 
 

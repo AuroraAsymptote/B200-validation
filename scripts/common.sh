@@ -56,7 +56,7 @@ detect_local_images() {
   fi
 
   if [[ -z "${GB300_PYTORCH_IMAGE:-}" ]] && ! python3 -c "import torch; assert torch.cuda.is_available()" >/dev/null 2>&1; then
-    for _cand in "${PYTORCH_IMAGE:-}" "nvcr.io/nvidia/pytorch:26.12-py3" "nvcr.io/nvidia/pytorch:26.11-py3" "lmsysorg/sglang:v0.5.23"; do
+    for _cand in "${PYTORCH_IMAGE:-}" "nvcr.io/nvidia/pytorch:26.12-py3" "nvcr.io/nvidia/pytorch:26.11-py3"; do
       if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
         export GB300_PYTORCH_IMAGE="$_cand"
         break
@@ -64,7 +64,7 @@ detect_local_images() {
     done
   fi
 
-  if [[ -z "${GB300_DCGM_IMAGE:-}" ]] && ! command -v dcgmi >/dev/null 2>&1; then
+  if [[ -z "${GB300_DCGM_IMAGE:-}" ]] && { ! command -v dcgmi >/dev/null 2>&1 || ! command -v nvbandwidth >/dev/null 2>&1; }; then
     for _cand in "${DCGM_IMAGE:-}" "nvcr.io/nvidia/cloud-native/dcgm:4.8.0-ubuntu24.04" "nvcr.io/nvidia/cloud-native/dcgm:4.7.1-ubuntu24.04"; do
       if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
         export GB300_DCGM_IMAGE="$_cand"
@@ -74,7 +74,7 @@ detect_local_images() {
   fi
 
   if [[ -z "${GB300_TOOLS_IMAGE:-}" ]]; then
-    for _cand in "${TOOLS_IMAGE:-}" "gb300-tools:ubuntu24.04" "jwy/gb300-tools:ubuntu24.04"; do
+    for _cand in "${TOOLS_IMAGE:-}" "gb300-tools:ubuntu24.04"; do
       if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
         export GB300_TOOLS_IMAGE="$_cand"
         break

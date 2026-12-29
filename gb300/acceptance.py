@@ -40,11 +40,7 @@ DEFAULTS = {
     "gpu_min_mem_mib": 260000,
     "gpu_name_regex": r"\bG?B300\b",
     "min_driver_major": 580,
-    "local_mode": False,
     "burnin_min_seconds": 43200,
-    "burnin_combined_host": True,
-    "burnin_combined_storage": True,
-    "burnin_post_verify": True,
     "power_min_seconds": 600,
     "gpu_min_w": 1300,
     "gpu_limit_w": 1400,
@@ -66,13 +62,10 @@ DEFAULTS = {
     "nccl_max_size": "16G",
     "loom_seconds": 600,
     "pair_debug": False,
-    "nccl_extra": [],
-    "stress_seconds": 300,
+    "nccl_extra": [8, 64],
+    "stress_seconds": 900,
     "stream_bin": "stream",
-    "cpu_fma_bin": "",
-    "fio_dir": "",
     "fio_dirs": [],
-    "fio_allow_write": False,
     "rdma_msg_size": 1048576,
     "scaleout_nccl": False,
     "network": [],
@@ -83,7 +76,16 @@ DEFAULTS = {
     "gemm_mnk": 16384,
     "gemm_rounds": 3,
     "kernels": {},
-    "minima": {},
+    "minima": {"bf16":1250,"fp8":2500,"fp4":6500,"hbm":2600,"fma":44,"local_triad":250000,"c2c":150,"hbm_stream":5.6},
+    "rack_probe": "",
+    "firmware": {},
+    "rack_id": "",
+    "power_modules": [],
+    "manual_evidence": {},
+    "sensor_max_c": {"gpu":85,"hbm":95,"cpu":95},
+    "min_pair_ratio": 0.9,
+    "network_aggregate_ratio": 0.9,
+    "imex_channel": 0,
     "ca_file": "",
     "baseline": "",
     "cuda_samples_dir": "",
@@ -110,7 +112,8 @@ def parse_size_bytes(text):
 
 
 def load_site(path):
-    site = DEFAULTS.copy()
+    import copy
+    site = copy.deepcopy(DEFAULTS)
     default_paths = {REPO_ROOT / "configs" / "site.json", REPO_ROOT / "site.json"}
     if not path.exists() and path not in default_paths:
         raise ValueError(f"指定配置文件不存在 {path}")
@@ -124,24 +127,42 @@ def load_site(path):
                 value = float(value)
             elif type(value) is not expected_type:
                 raise ValueError(f"配置项类型不符 {key}")
-            if type(value) is int and not 1 <= value <= 2147483647:
+            if type(value) is int and not (0 if key == "imex_channel" else 1) <= value <= 2147483647:
                 raise ValueError(f"参数越界 {key}")
             if type(value) is float and not 0.0 < value <= 1.0:
                 raise ValueError(f"比例参数越界 {key}")
-            site[key] = value
-    if site["hpl_type"] not in ("FP16", "FP8", "FP4") or set(site["nccl_extra"]) - {8, 64}:
-        raise ValueError("检查 hpl_type / nccl_extra")
-    if len(site["nccl_extra"]) != len(set(site["nccl_extra"])):
-        raise ValueError("nccl_extra 不允许重复规模")
+            if key in ("minima", "sensor_max_c"):
+                site[key].update(value)
+            else:
+                site[key] = value
+    if (site["trays"], site["gpus_per_tray"], site["nvlinks_per_gpu"],
+          site["cpu_sockets"], site["cpu_cores"]) != (18, 4, 18, 2, 144):
+        raise ValueError("整柜验收限定 GB300 NVL72 18×4 卡、单卡 18 链路、双路 144 核")
+    if (site["burnin_min_seconds"] < 43200 or site["power_min_seconds"] < 600
+            or sorted(site["nccl_extra"]) != [8, 64] or parse_size_bytes(site["nccl_max_size"]) < 2**34):
+        raise ValueError("整柜需保留 600s 功耗、12h 长稳、8/64 卡和 16G NCCL 验收基线")
+    if (site["gpu_name_regex"] != DEFAULTS["gpu_name_regex"] or
+            site["gpu_min_mem_mib"] < DEFAULTS["gpu_min_mem_mib"] or site["page_size"] != 65536 or
+            site["hpl_nprow"] * site["hpl_npcol"] != 72 or site["hpl_single_nprow"] * site["hpl_single_npcol"] != 4):
+        raise ValueError("请核对 GB300 GPU、内存、页大小和 HPL 网格")
+    for key in ("gpu", "hbm", "cpu"):
+        site["sensor_max_c"][key] = ck.number(site["sensor_max_c"][key], positive=True)
+    if site["rack_probe"] and not os.path.isabs(site["rack_probe"]):
+        raise ValueError("rack_probe 必须是绝对路径")
+    if site["hpl_type"] not in ("FP16", "FP8", "FP4"):
+        raise ValueError("检查 hpl_type")
     if site["gpu_min_w"] > site["gpu_limit_w"]:
         raise ValueError("gpu_min_w 超出功率上限")
     parse_size_bytes(site["nccl_max_size"])
     for key, value in site["minima"].items():
         if key not in {"cpu", "fma", "triad", "bf16", "fp8", "fp4", "hbm",
-                       "read", "write", "randread", "randwrite"}:
+                       "read", "write", "randread", "randwrite", "local_triad", "c2c", "hbm_stream"}:
             raise ValueError(f"未知下限 {key}")
         site["minima"][key] = ck.number(value, positive=True)
     for meter in site["meters"]:
+        for k, bounds in meter.get("ranges", {}).items():
+            if len(bounds) != 2 or ck.number(bounds[0]) >= ck.number(bounds[1]):
+                raise ValueError(f"仪表安全区间无效 {k}")
         url = urlsplit(meter["url"])
         if (url.scheme != "https" or not url.hostname or url.username is not None
                 or url.query or url.fragment or not meter.get("fields")
@@ -156,6 +177,14 @@ def load_site(path):
     for entry in site["fio_dirs"]:
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not entry["path"].startswith("/"):
             raise ValueError("fio_dirs 每项需为含绝对路径 path 的对象")
+        if type(entry.get("allow_write", False)) is not bool:
+            raise ValueError("allow_write 仅接受 JSON 布尔值")
+    if site["fio_dirs"]:
+        from gb300 import disks
+        disks.targets(site)
+    if site["network"]:
+        from gb300 import extras
+        extras.network_plan(site)
     return site
 
 
@@ -185,6 +214,26 @@ def terminate(proc):
         proc.wait()
     except ProcessLookupError:
         proc.wait()
+
+
+# Keep the SSH stdin open while a remote burn job runs. EOF also covers a
+# controller process crash. Only signal the process group created for this job.
+OWNED_JOB = r'''
+setsid "$@" </dev/null &
+job=$!
+stop_job() {
+    kill -TERM -- "-$job" 2>/dev/null || true
+    for _ in {1..20}; do kill -0 -- "-$job" 2>/dev/null || return; sleep .2; done
+    kill -KILL -- "-$job" 2>/dev/null || true
+}
+trap 'stop_job; exit 130' TERM HUP INT
+while kill -0 "$job" 2>/dev/null; do
+    read -r -t 1 line
+    rc=$?
+    if (( rc <= 128 )); then stop_job; exit 130; fi
+done
+wait "$job"
+'''
 
 
 class Run:
@@ -240,10 +289,20 @@ class Run:
     def total_gpus(self):
         return self.trays * self.gpus_per_tray
 
+    def trip(self, item, reason):
+        self.add(HEAD, item, ("FAIL", reason))
+        self.cancel.set()
+
     def folder(self, host):
         return self.head if host == HEAD else self.root / "raw" / host
 
     def prepare(self):
+        from gb300.excel_report import collect_session_runs
+        for prior in collect_session_runs(self.session_dir).values():
+            if (prior.get("scope") != "rack"
+                    or list(prior["trays"]) != self.hosts
+                    or prior["site"].get("rack_id") != self.site.get("rack_id")):
+                raise ValueError("会话与当前范围、托盘清单或机柜编号不一致，请使用独立 SESSION_ID")
         self.root.mkdir(parents=True, exist_ok=False)
         self.head.mkdir()
         self.module_report.mkdir(parents=True, exist_ok=True)
@@ -280,25 +339,34 @@ class Run:
                 "-o", "ServerAliveCountMax=3", f"{self.user}@{host}", shlex.join(args)]
 
     def cmd(self, host, file, args, check=ck.collected, limit=120, *, optional=False,
-            allow_skip=False, cwd=None, binary=False):
+            allow_skip=False, cwd=None, binary=False, supervised=False):
         """Stream stdout and stderr separately, never via a pipeline that hides exit codes."""
         if self.cancel.is_set():
             return ""
         path = self.folder(host) / file
         path.parent.mkdir(parents=True, exist_ok=True)
         err = path.with_name(path.name + ".stderr")
-        if host != HEAD and not self.site.get("local_mode"):
+        if supervised:
+            args = ["bash", "-c", OWNED_JOB, "gb300-job", *args]
+        if host != HEAD:
             args = self.ssh(host, ["env", "LC_ALL=C", "timeout", "-k", "15", str(limit), *args])
         started = time.monotonic()
         reason = ""
         with path.open("wb") as out, err.open("wb") as errors:
             try:
                 with sp.Popen(args, stdout=out, stderr=errors, cwd=cwd, env=self.env,
-                              stdin=sp.DEVNULL, start_new_session=True) as p:
+                              stdin=sp.PIPE if supervised else sp.DEVNULL, start_new_session=True) as p:
                     while p.poll() is None:
                         if self.cancel.is_set() or time.monotonic() - started > limit + 30:
                             reason = "中断" if self.cancel.is_set() else "超时"
-                            terminate(p)
+                            if supervised:
+                                p.stdin.close()
+                                try:
+                                    p.wait(timeout=8)
+                                except sp.TimeoutExpired:
+                                    terminate(p)
+                            else:
+                                terminate(p)
                             break
                         try:
                             p.wait(timeout=0.5)
@@ -350,7 +418,7 @@ class Run:
 
     def status(self, host=None):
         return ck.worst(row["status"] for row in self.records
-                        if (host is None or row["host"] == host) and not row["optional"])
+                        if (host is None or row["host"] == host) and (not row["optional"] or row["status"] == "FAIL"))
 
     def archive(self):
         for h in self.hosts:
@@ -366,7 +434,7 @@ class Run:
             except OSError as exc:
                 self.add(h, "archive", ("ERROR", str(exc)))
         if self.cancel.is_set():
-            self.add(HEAD, "interrupt", ("INCOMPLETE", "用户中断，保留已采集数据"))
+            self.add(HEAD, "interrupt", ("INCOMPLETE", "中断或保护停载，保留已采集数据"))
         status = self.status()
         by_host = {h: self.status(h) for h in self.hosts}
         counts = Counter(r["status"] for r in self.records if not r["optional"])
@@ -376,7 +444,7 @@ class Run:
                        session_id=self.session_id, started=self.started, finished=stamp(), status=status,
                        requested_seconds=self.seconds, trays=by_host, head=self.status(HEAD),
                        counts=dict(counts), optional_counts=dict(opt_counts),
-                       site=self.site, snapshot=self.snapshot,
+                       site=self.site, snapshot=self.snapshot, scope="rack",
                        metrics=self.metrics, results=self.records)
         (self.root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                                                 encoding="utf-8")
@@ -404,7 +472,7 @@ class Run:
                 print("选测检查记录", " ".join(f"{key}={opt_counts[key]}" for key in
                       ("PASS", "FAIL", "ERROR", "INCOMPLETE", "SKIP")), file=f)
             print(" ".join(f"{h}={s}" for h, s in by_host.items()), file=f)
-            print("仅为已执行项目初筛。选测不参与总判定，未设下限的性能只记录。", file=f)
+            print("仅为已执行项目初筛。选测明确失败同样不通过，未设下限的性能只记录。", file=f)
             skipped = [r for r in self.records if r["status"] == "SKIP"]
             if skipped:
                 print(f"\n[SKIP 汇总 ({len(skipped)} 项)]", file=f)
@@ -445,7 +513,8 @@ class Run:
             if md_path:
                 extra_outputs.append(f"报告 {md_path} / {txt_path}")
         except Exception as exc:
-            extra_outputs.append(f"汇总生成提示: {exc}")
+            extra_outputs.append(f"汇总生成失败: {exc}")
+            status = "ERROR"
 
         print(f"测试目录 {self.module_report}\n"
               f"初筛报告 {self.module_report / 'summary_report.txt'}\n"

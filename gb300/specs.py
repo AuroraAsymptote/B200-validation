@@ -25,7 +25,7 @@ MODULE_META = {
     "03_power": {
         "dir_prefix": "03_peak_power_thermal",
         "title": "整柜峰值功耗与液冷散热",
-        "focus": "单托盘targeted_power、整柜72卡同步峰值mnubergemm、1Hz温控/降频遥测与PDU/CDU读数",
+        "focus": "targeted_power、mnubergemm脉冲与72卡持续GEMM/AllReduce、1Hz温控/降频遥测与PDU/CDU读数",
     },
     "04_burnin_12h": {
         "dir_prefix": "04_burnin_stability",
@@ -35,12 +35,12 @@ MODULE_META = {
     "05_cpu": {
         "dir_prefix": "05_cpu_compute",
         "title": "Grace_CPU单核FMA与全核压测",
-        "focus": "36颗Grace分路单核FP64 SIMD FMA极限吞吐、144核stress-ng矩阵压测与EDAC/RAS监控",
+        "focus": "36颗Grace分路单核FP64 SIMD FMA极限吞吐、2592核逐核校验与全核stress-ng矩阵压测与EDAC/RAS监控",
     },
     "06_memory": {
         "dir_prefix": "06_memory_bandwidth",
         "title": "LPDDR5X主存带宽与校验",
-        "focus": "整托盘及分路本地/跨路STREAM Triad极限带宽(含最优线程探测)、65%容量VM数据校验与EDAC UE",
+        "focus": "整托盘及分路本地/跨路STREAM Triad固定满核带宽、80%容量VM数据校验与EDAC UE",
     },
     "07_storage": {
         "dir_prefix": "07_nvme_storage",

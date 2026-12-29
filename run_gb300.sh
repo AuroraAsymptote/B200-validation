@@ -24,8 +24,8 @@ declare -A MODULE_TITLE=(
   ["02"]="NVLink全互联、NCCL(NVLS)、NVSHMEM与NVLoom (02_nvlink_collective)"
   ["03"]="整柜峰值功耗与液冷散热遥测 (03_peak_power_thermal, 默认600s)"
   ["04"]="整柜长稳综合压测(GPU+CPU+内存+NVMe)与恢复复验 (04_burnin_stability)"
-  ["05"]="Grace CPU 分路单核FP64 FMA与全核压测 (05_cpu_compute)"
-  ["06"]="LPDDR5X 主存本地/跨路STREAM与65%容量校验 (06_memory_bandwidth)"
+  ["05"]="Grace CPU 分路单核、2592 核 FP64 FMA 校验与全核压测 (05_cpu_compute)"
+  ["06"]="LPDDR5X 主存本地/跨路STREAM与80%容量校验 (06_memory_bandwidth)"
   ["07"]="NVMe Gen5x4 SMART健康与fio读写性能 (07_nvme_storage)"
   ["08"]="CX-8(800G)单轨/多轨并发GPUDirect RDMA与BF3外部网络 (08_external_network_rdma)"
   ["09"]="授权整柜重启后恢复核查 (09_reboot_recovery)"
@@ -88,23 +88,24 @@ pack_session() {
   if [[ -z "$target" ]]; then
     target=$(latest_session_dir) || { echo "未找到可打包的测试会话目录 (位于 ${REPORT_DIR}/session_*)" >&2; return 1; }
   fi
-  target="$(cd "$target" && pwd)"
-  python3 -B -m gb300.report_gen "$target" >/dev/null 2>&1 || true
+  target="$(cd "$target" && pwd)" || return 1
+  python3 -B -m gb300.report_gen "$target" || return 1
 
   local base_name
   base_name="$(basename "$target")"
   local ts_part="${base_name#session_}"
   local out_tar="${REPORT_DIR}/GB300_NVL72_交付结果包_${ts_part}.tar.gz"
 
-  tar -czf "$out_tar" -C "$(dirname "$target")" "$base_name"
+  tar -czf "$out_tar.part" -C "$(dirname "$target")" "$base_name" || return 1
+  mv -f -- "$out_tar.part" "$out_tar" || return 1
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${REPORT_DIR}" && sha256sum "$(basename "$out_tar")" > "$(basename "$out_tar").sha256")
+    (cd "${REPORT_DIR}" && sha256sum "$(basename "$out_tar")" > "$(basename "$out_tar").sha256") || return 1
   fi
   echo "=========================================================================="
   echo "  已生成整柜验收一键回传交付包:"
   echo "  压缩包 : ${out_tar}"
   [[ -f "${out_tar}.sha256" ]] && echo "  校验值 : ${out_tar}.sha256"
-  echo "  内含自动回填高亮 Excel 验收表、总结报告(.md/.txt)及各分项完整原始日志。"
+  echo "  包含会话报告和分项证据。正式整柜会话另含自动回填 Excel。"
   echo "=========================================================================="
 }
 
@@ -134,20 +135,22 @@ run_sequence() {
     local rc=0
     SESSION_ID="${SESSION_ID}" SESSION_DIR="${SESSION_DIR}" bash "$script" "${extra_arg[@]}" || rc=$?
     if (( rc == 130 )); then
-      echo "  [中断] 模块 ${m} 被用户中断 (RC=130)，停止后续队列。" | tee -a "$batch_log"
+      echo "  [中断] 模块 ${m} 中断或保护停载 (RC=130)，停止后续队列。" | tee -a "$batch_log"
       return 130
     elif (( rc == 0 )); then
       printf "  [PASS] 模块 %-2s | RC=0   | %s\n" "$m" "${MODULE_TITLE[$m]}" | tee -a "$batch_log"
     else
       printf "  [WARN] 模块 %-2s | RC=%-3d | 详见该项 summary_report.txt 及会话总结报告\n" "$m" "$rc" | tee -a "$batch_log"
       overall_rc=1
+      break
     fi
   done
 
   echo ""
-  python3 -B -m gb300.report_gen "${SESSION_DIR}" || true
   if (( auto_pack == 1 )); then
-    pack_session "${SESSION_DIR}" || true
+    pack_session "${SESSION_DIR}" || return 1
+  else
+    python3 -B -m gb300.report_gen "${SESSION_DIR}" || return 1
   fi
   return "$overall_rc"
 }

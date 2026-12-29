@@ -201,14 +201,14 @@ def build_inventory_dossier(run) -> Path:
             g_part = x_row.get("board_part_number", "N/A")
             g_bdf = x_row.get("bdf", "N/A")
             g_plim = x_row.get("power_limit", "N/A")
-            g_links = nvl_per_gpu.get(g_idx, 0)
+            g_links = nvl_per_gpu.get(g_idx, "N/A")
             g_fab = f"{x_row.get('fabric_state', 'N/A')}/{x_row.get('fabric_status', 'N/A')}"
             g_cu = x_row.get("cluster_uuid", "N/A")
             g_rec = {
                 "tray": tray_tag, "host": h, "gpu_index": g_idx, "model": g_model,
                 "uuid": g_uuid, "serial": g_serial, "part_number": g_part, "bdf": g_bdf,
                 "vbios": g_vbios, "visible_mem": g_mem, "power_limit": g_plim,
-                "active_nvlinks": g_links, "nvlink_rate": nvl_rate or "50 GB/s",
+                "active_nvlinks": g_links, "nvlink_rate": nvl_rate or "N/A",
                 "fabric": g_fab, "cluster_uuid": g_cu,
             }
             gpu_rows.append(g_rec)
@@ -318,17 +318,22 @@ def build_inventory_dossier(run) -> Path:
         ("cuda_version", "CUDA 版本"),
         ("vbios_version", "GPU VBIOS 版本"),
         ("dcgm_version", "DCGM 版本"),
+        ("imex_version", "IMEX 版本"),
         ("doca_ofed_version", "DOCA / OFED 网络驱动版本"),
     ):
         vals = sorted({str(t[key]) for t in online_trays if t.get(key) and t[key] != "N/A"})
         consistency[key] = {
             "label": label,
             "values": vals or ["未采集/N/A"],
-            "consistent": len(vals) <= 1,
+            "consistent": len(vals) == 1 and len(online_trays) == run.trays and all(
+                t.get(key) and t[key] != "N/A" for t in online_trays),
         }
 
     doc = {
         "session_id": run.session_id,
+        "scope": "rack",
+        "rack_id": run.site.get("rack_id"),
+        "rack_devices": run.snapshot.get(run.hosts[0], {}).get("rack_serials", []),
         "run_name": run.name,
         "generated_at": run.started,
         "online_trays": len(online_trays),

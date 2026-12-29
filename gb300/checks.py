@@ -20,10 +20,12 @@ def nvswitch_health(text):
            if re.search(r"\b(not[_ ]ok|critical|fault|failed|degraded|unhealthy)\b", s, re.I)]
     if bad:
         return "FAIL", f"交换托盘异常: {bad[0][:160]}"
+    if not re.search(r"\b(ok|healthy|normal|operational|good|up)\b", text, re.I):
+        return "INCOMPLETE", "未识别交换托盘正常状态"
     return "PASS", "NVSwitch 系统健康检查正常"
 
 
-def ib_counters_delta(before, after):
+def ib_counters_delta(before, after, expected=None):
     """Compare pre/post InfiniBand/RoCE port counters (rate, link_downed, fec_err)."""
     def parse(text):
         ports = {}
@@ -51,24 +53,32 @@ def ib_counters_delta(before, after):
     if not pre_p or not post_p:
         return ("SKIP", "无 InfiniBand/RoCE sysfs 端口计数"), []
     metrics = []
-    down_inc = []
-    for pid, cur in sorted(post_p.items()):
-        old = pre_p.get(pid, {})
-        d_down = (cur["link_downed"] - old["link_downed"]
-                  if cur["link_downed"] is not None and old.get("link_downed") is not None else 0)
-        d_fec = (cur["fec_err"] - old["fec_err"]
-                 if cur["fec_err"] is not None and old.get("fec_err") is not None else 0)
-        if d_down > 0:
-            down_inc.append(f"{pid}(+{d_down})")
-        metrics.append({
-            "port": pid,
-            "rate_gbps": cur["rate_gbps"],
-            "state": cur["state"],
-            "link_downed_delta": d_down,
-            "fec_err_delta": d_fec,
-        })
-    if down_inc:
-        return ("FAIL", f"测试期间发生网卡掉链 {', '.join(down_inc)}"), metrics
+    issues, missing = [], []
+    for pid in sorted(set(expected) if expected else pre_p.keys() | post_p.keys()):
+        if pid not in pre_p or pid not in post_p:
+            missing.append(pid)
+            continue
+        old, cur = pre_p[pid], post_p[pid]
+        result = {"port": pid, "rate_gbps": cur["rate_gbps"], "state": cur["state"]}
+        for sample in (old, cur):
+            if sample["rate_gbps"] is None or not sample["state"]:
+                missing.append(pid)
+            elif (not re.search(r"\bACTIVE\b", sample["state"], re.I)
+                  or (expected and sample["rate_gbps"] != expected[pid])):
+                issues.append(f"{pid} {sample['state']} {sample['rate_gbps']}Gb/s")
+        for key in ("link_downed", "fec_err"):
+            a, b = old[key], cur[key]
+            if a is None or b is None or b < a:
+                missing.append(f"{pid}/{key}")
+            else:
+                result[key + "_delta"] = b - a
+                if b > a:
+                    issues.append(f"{pid}/{key}+{b-a}")
+        metrics.append(result)
+    if issues:
+        return ("FAIL", "链路异常 " + ", ".join(issues)), metrics
+    if missing:
+        return ("INCOMPLETE", "端口/计数器缺失或回退 " + ", ".join(missing)), metrics
     return ("PASS", f"{len(metrics)} 端口无掉链增量"), metrics
 
 
@@ -320,6 +330,7 @@ def gpu_xml_metrics(text):
             "fabric_status": fb_status,
             "fabric_health": fb_health,
             "cluster_uuid": cluster_uuid,
+            "clique_id": card.findtext("fabric/cliqueId") or card.findtext("gpu_fabric/cliqueId"),
             "vol_ue": vol_ue,
             "agg_ue": agg_ue,
             "remap_failure": remap_fail,
@@ -495,7 +506,7 @@ def nccl_table(text):
                     "oop_time_us": number(parts[5]),
                     "oop_algbw": number(parts[6]),
                     "oop_busbw": number(parts[7]),
-                    "oop_wrong": 0 if parts[8] == "N/A" else int(parts[8]),
+                    "oop_wrong": None if parts[8] == "N/A" else int(parts[8]),
                     "ip_time_us": number(parts[9]),
                     "ip_algbw": number(parts[10]),
                     "ip_busbw": number(parts[11]),
@@ -581,6 +592,8 @@ def bandwidth_per_gpu(text, name, size):
     matrix = matrices[name]
     out = {}
     if "device_to_device" in name:
+        if len(matrix) != size or any(len(row) != size for row in matrix):
+            return {}
         for i, row in enumerate(matrix):
             vals = [number(v, positive=True) for j, v in enumerate(row) if j != i and v != "N/A"]
             if vals:
@@ -593,6 +606,8 @@ def bandwidth_per_gpu(text, name, size):
                 }
     else:
         vals = [number(v, positive=True) for row in matrix for v in row if v != "N/A"]
+        if len(vals) != size:
+            return {}
         for i, v in enumerate(vals):
             out[i] = {"value": round(v, 2)}
     return out
@@ -618,8 +633,15 @@ def bandwidth(text, names, size, minimum=None, median_ratio=None):
         p5 = percentile(values, 5)
         med = statistics.median(values)
         results.append(f"{name} n={len(values)} min={min(values):.1f} p5={p5:.1f} mean={avg:.1f} GB/s")
-        if minimum and avg < minimum:
+        if minimum and "device_to_device" in name and avg <= minimum:
+            return "FAIL", f"{results[-1]} 均值须大于 {minimum}"
+        if minimum and "device_to_device" not in name and min(values) < minimum:
             return "FAIL", f"{results[-1]} < {minimum}"
+        if "device_to_device" in name and median_ratio:
+            slow = [(i, j, float(v)) for i, row in enumerate(matrix) for j, v in enumerate(row)
+                    if i != j and float(v) < med * median_ratio]
+            if slow:
+                return "FAIL", f"{name} {len(slow)} 对低于中位数×{median_ratio}，行/列/GB/s {slow[:8]}"
         if median_ratio and min(values) < med * median_ratio:
             return "FAIL", f"{results[-1]} 最低值低于中位数 {med:.1f} 的 {median_ratio*100:.0f}%"
     return "PASS", " | ".join(results)
@@ -692,6 +714,8 @@ def dmon(path, seconds, site, power, gpus_per_tray=4):
                     f"核心/HBM最高{temp:g}/{hbm:g}℃ SM均值{clocks/max(busy,1):.0f}MHz")
         if n < max(1, seconds*0.95) or busy < max(1, seconds*0.8) or min(hbm, temp, clocks, total) <= 0:
             states.append("INCOMPLETE")
+        elif temp > site["sensor_max_c"]["gpu"] or hbm > site["sensor_max_c"]["hbm"]:
+            states.append("FAIL")
         elif power and not site["gpu_min_w"] <= mean <= site["gpu_limit_w"]:
             states.append("FAIL")
         else:

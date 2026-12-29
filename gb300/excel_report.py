@@ -6,6 +6,7 @@ formula cells, forces full formula recalculation on open, and highlights cells t
 fail checks or deviate excessively from GB300 theoretical / baseline specs.
 """
 import datetime as dt
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -49,11 +50,12 @@ def collect_session_runs(session_dir: Path):
         list(session_dir.glob("*/run_data.json")) + list(session_dir.glob("gb300_*.json")),
         key=lambda p: (p.stat().st_mtime_ns, str(p)),
     )
+    identity = None
     for p in candidates:
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"不能解析会话记录 {p}") from exc
         mod = doc.get("module")
         if not mod:
             run_name = doc.get("run", "")
@@ -62,6 +64,11 @@ def collect_session_runs(session_dir: Path):
                     mod = known
                     break
         if mod:
+            site = doc.get("site", {})
+            current = (doc.get("scope"), site.get("rack_id"), tuple(doc.get("trays", {})))
+            if identity is not None and identity != current:
+                raise ValueError("同一会话不允许混用不同机柜、验证范围或托盘顺序")
+            identity = current
             doc["_source_dir"] = str(p.parent.name)
             runs_by_mod[mod] = doc
     return runs_by_mod
@@ -286,6 +293,11 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
             return m
         return None
 
+    def proven(host, item, module=None):
+        rows = [r for r in all_results if r["host"] == host and r["item"] == item
+                and (module is None or r["_mod"] == module)]
+        return bool(rows) and all(r["status"] == "PASS" for r in rows)
+
     # 1. Sheet `规格与依据` — fill D65:D68 baseline cells if blank so status formulas resolve
     gpu_min_mib = int(site.get("gpu_min_mem_mib", 260000))
     put("规格与依据", "D65", gpu_min_mib, only_if_empty=True)
@@ -352,8 +364,8 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
     hpl_pf = find_metric("hpl_mxp_pflops")
     hpl_lu = find_metric("hpl_mxp_lu_pflops")
     hpl_fp8_lu = find_metric("hpl_mxp_fp8_lu_pflops")
-    if hpl_pass is not None or hpl_pf is not None:
-        passed_flag = 1 if (hpl_pass == 1 or (hpl_pf and float(hpl_pf) > 0)) else 0
+    if hpl_pass is not None:
+        passed_flag = int(hpl_pass == 1)
         put("整柜联测", "G16", passed_flag, "" if passed_flag == 1 else "alert", "HPL-MxP 残差未通过")
         notes = []
         if hpl_pf:
@@ -378,43 +390,21 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
             hl_t = "alert" if online_cnt < exp_trays else ("warn" if online_cnt < arch["compute_trays"] else "")
             put("整柜清点", "F9", online_cnt, hl_t,
                 f"在线计算托盘 {online_cnt} (GB300 整柜理论 {arch['compute_trays']} 台)")
-        ver_recs = [r for r in env_doc.get("results", []) if r["item"] == "versions"]
-        if ver_recs:
-            v_ok = 1 if ver_recs[-1]["status"] == "PASS" else 0
-            put("整柜清点", "F30", v_ok, "" if v_ok == 1 else "alert", "托盘间固件/软件版本不一致")
-    sw_ok = find_metric("nvswitch_trays_healthy")
-    if sw_ok is not None:
-        put("整柜清点", "F15", int(sw_ok), "alert" if int(sw_ok) < arch["nvswitch_trays"] else "", f"NVSwitch 在线 {sw_ok}/9")
-        put("整柜清点", "F16", int(sw_ok) * 2, "alert" if int(sw_ok) * 2 < arch["nvswitch_asics_total"] else "", f"NVSwitch ASIC {int(sw_ok)*2}/18")
-        put("整柜清点", "F17", int(sw_ok), "alert" if int(sw_ok) < arch["nvswitch_trays"] else "", f"NVSwitch 健康 {sw_ok}/9")
-    cx8_list = [int(m["value"]) for m in all_metrics if m["name"] == "cx8_pci_funcs"]
-    if cx8_list:
-        cx8_tot = sum(cx8_list)
-        put("整柜清点", "F22", cx8_tot, "alert" if cx8_tot < exp_trays * 4 else ("warn" if cx8_tot < arch["cx8_nics_total"] else ""),
-            f"ConnectX-8 识别数 {cx8_tot} (整柜理论 {arch['cx8_nics_total']})")
-    bf3_list = [int(m["value"]) for m in all_metrics if m["name"] == "bf3_pci_funcs"]
-    if bf3_list:
-        # Each BF3 B3240 dual-port card typically exposes 2 PCIe PFs; normalize to card count if 2/tray
-        bf3_cards = sum(max(1, v // 2) if v >= 2 else v for v in bf3_list)
-        put("整柜清点", "F23", bf3_cards, "alert" if bf3_cards < exp_trays else ("warn" if bf3_cards < arch["bf3_dpus_total"] else ""),
-            f"BlueField-3 识别数 {bf3_cards} (整柜理论 {arch['bf3_dpus_total']})")
-    e1s_cap = [m for m in all_metrics if m["name"] == "capacity_tb" and float(m["value"]) >= 2.8]
-    m2_cap = [m for m in all_metrics if m["name"] == "capacity_tb" and 0 < float(m["value"]) < 2.8]
-    e1s_env = [int(m["value"]) for m in all_metrics if m["name"] == "e1s_drives_detected"]
-    m2_env = [int(m["value"]) for m in all_metrics if m["name"] == "m2_drives_detected"]
-    if e1s_cap or e1s_env:
-        e_cnt = len({(m["host"], m["entity"]) for m in e1s_cap}) if e1s_cap else sum(e1s_env)
-        put("整柜清点", "F25", e_cnt, "alert" if e_cnt < exp_trays * 2 else ("warn" if e_cnt < arch["e1s_data_drives_total"] else ""),
-            f"E1.S 数据盘识别 {e_cnt} 块 (整柜理论 {arch['e1s_data_drives_total']} 块)")
-    if m2_cap or m2_env:
-        m_cnt = len({(m["host"], m["entity"]) for m in m2_cap}) if m2_cap else sum(m2_env)
-        put("整柜清点", "F26", m_cnt, "alert" if m_cnt < exp_trays else ("warn" if m_cnt < arch["m2_sys_drives_total"] else ""),
-            f"M.2 系统盘识别 {m_cnt} 块 (整柜理论 {arch['m2_sys_drives_total']} 块)")
-    bmc_ok_hosts = {r["host"] for r in all_results if r["item"] in ("bmc_info.log", "bmc_sdr_pre.log") and r["status"] == "PASS"}
-    if bmc_ok_hosts:
-        b_cnt = len(bmc_ok_hosts)
-        put("整柜清点", "F31", b_cnt, "alert" if b_cnt < exp_trays else ("warn" if b_cnt < arch["compute_trays"] else ""),
-            f"计算托盘 BMC 正常 {b_cnt} 台 (整柜理论 {arch['compute_trays']} 台)")
+        if (proven("mut_headnode", "versions", "00_env") and proven("mut_headnode", "rack_devices", "00_env")
+                and len(hosts) == exp_trays and all(proven(h, "firmware", "00_env") for h in hosts)):
+            put("整柜清点", "F30", 1)
+        if proven("mut_headnode", "physical_evidence", "00_env") and all(
+                proven(h, "bmc_info.log", "00_env") and proven(h, "bmc_sdr_pre.log", "00_env") for h in hosts):
+            put("整柜清点", "F31", len(hosts))
+    for ref, key in (("F15", "nvswitch_trays_healthy"), ("F16", "nvswitch_asics"),
+                     ("F17", "nvswitch_trays_healthy"), ("F18", "oob_healthy"),
+                     ("F23", "bf3_cards"), ("F24", "oob_healthy")):
+        put("整柜清点", ref, find_metric(key))
+    for ref, key, per in (("F22", "cx8_devices", 4), ("F25", "e1s_drives_detected", 2),
+                          ("F26", "m2_drives_detected", 1)):
+        vals = [find_metric(key, h, "tray") for h in hosts]
+        if len(vals) == exp_trays and None not in vals:
+            put("整柜清点", ref, sum(vals), "alert" if sum(vals) != per * exp_trays else "", key)
 
     # Peer medians for slow-card / slow-CPU detection across the rack
     def peer_median(metric_name):
@@ -434,8 +424,6 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
 
     # 5, 6, 8. Per-GPU sheets (`GPU健康`, `通信互联`, `GPU算力`) — up to 18 trays × 4 GPUs (rows 9..80)
     for h, t_idx in host_idx.items():
-        xid_fail = any(r["host"] == h and r["item"] == "Xid" and r["status"] == "FAIL" for r in all_results)
-        nvl_fail = any(r["host"] == h and r["item"] == "nvlink_delta" and r["status"] == "FAIL" for r in all_results)
         for g in range(min(4, int(site.get("gpus_per_tray", 4)))):
             row_n = 9 + t_idx * 4 + g
             ent = f"GPU{g}"
@@ -448,7 +436,7 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
             reg = find_metric("fabric_registered", h, ent)
             if reg is None and any(r["host"] == h and r["item"] == "fabric.xml" and r["status"] == "PASS" for r in all_results):
                 reg = 1
-            vol_ue = find_metric("volatile_ue", h, ent)
+            vol_ue = find_metric("volatile_ue_delta", h, ent)
             agg_ue = find_metric("aggregate_ue", h, ent)
             l4_bad = find_metric("dcgm_l4_fail_skip", h, ent)
             remap_anom = find_metric("remap_anomaly", h, ent)
@@ -470,10 +458,12 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
                 put("GPU健康", f"F{row_n}", int(reg), "alert" if int(reg) != 1 else "", f"{h}/{ent} Fabric 未注册")
             if vol_ue is not None:
                 put("GPU健康", f"G{row_n}", int(vol_ue), "alert" if int(vol_ue) > 0 else "", f"{h}/{ent} 新增 UE={vol_ue}")
-                put("GPU健康", f"H{row_n}", 1 if xid_fail else 0, "alert" if xid_fail else "", f"{h} 出现新增 Xid")
-                put("GPU健康", f"I{row_n}", int(l4_bad or 0), "alert" if int(l4_bad or 0) > 0 else "", f"{h}/{ent} DCGM 失败/跳过={l4_bad}")
-                put("GPU健康", f"J{row_n}", int(remap_anom or 0), "alert" if int(remap_anom or 0) > 0 else "", f"{h}/{ent} 行重映射异常")
-                put("GPU健康", f"K{row_n}", int(agg_ue or 0), "warn" if int(agg_ue or 0) > 0 else "", f"{h}/{ent} 历史 UE={agg_ue}")
+            if proven(h, "Xid"):
+                put("GPU健康", f"H{row_n}", 0)
+            for col, val in (("I", l4_bad), ("J", remap_anom), ("K", agg_ue)):
+                if val is not None:
+                    put("GPU健康", f"{col}{row_n}", int(val),
+                        ("warn" if col == "K" else "alert") if val else "", f"{h}/{ent} 健康项 {col}={val}")
 
             # Sheet 04: 通信互联
             h2d = find_metric("c2c_h2d_sm_gbs", h, ent) or find_metric("c2c_h2d_gbs", h, ent)
@@ -489,25 +479,25 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
                      "warn" if v < peaks["c2c_gpu_unidir_gbs"] * 0.75 else "")
                 put("通信互联", f"D{row_n}", v, hl, f"{h}/{ent} C2C D2H {v} GB/s 偏低 (理论单向 {peaks['c2c_gpu_unidir_gbs']} GB/s)")
 
-            p2p_obj = (find_metric_obj("multinode_device_to_device_memcpy_write_ce_mean_gbs", "mut_headnode", rank_ent)
-                       or find_metric_obj("device_to_device_memcpy_write_ce_mean_gbs", h, ent))
+            p2p_obj = find_metric_obj("multinode_device_to_device_memcpy_write_ce_mean_gbs", "mut_headnode", rank_ent)
             if p2p_obj is not None:
                 mean_bw = float(p2p_obj["value"])
                 note = p2p_obj.get("note", "")
                 pm = re.search(r"peers=(\d+)\s+min=([\d.]+)\s+p5=([\d.]+)", note)
-                peers = int(pm[1]) if pm else (exp_gpus - 1)
-                min_bw = float(pm[2]) if pm else mean_bw
-                p5_bw = float(pm[3]) if pm else mean_bw
-                is_mut = "multinode" in p2p_obj["name"]
-                floor_bw = thr["mut_rack_all_pairs_p2p_min_gbs"] if is_mut else thr["sut_intra_tray_p2p_min_gbs"]
+                peers = int(pm[1]) if pm else None
+                min_bw = float(pm[2]) if pm else None
+                p5_bw = float(pm[3]) if pm else None
+                floor_bw = thr["mut_rack_all_pairs_p2p_min_gbs"]
                 hl = "alert" if mean_bw < floor_bw else ("warn" if mean_bw < thr["mut_healthy_empirical_gbs"] else "")
                 put("通信互联", f"E{row_n}", peers)
                 put("通信互联", f"F{row_n}", min_bw)
                 put("通信互联", f"G{row_n}", p5_bw)
                 put("通信互联", f"H{row_n}", mean_bw, hl,
                     f"{h}/{ent} NVLink P2P 均值 {mean_bw} GB/s (理论 900 GB/s, 红线 {floor_bw} GB/s)")
-                put("通信互联", f"I{row_n}", 0)
-                put("通信互联", f"J{row_n}", 1 if nvl_fail else 0, "alert" if nvl_fail else "", f"{h} NVLink 误码计数增长")
+                if find_metric("mut_verified") == 1 and peers == exp_gpus - 1:
+                    put("通信互联", f"I{row_n}", 0)
+                if proven(h, "nvlink_delta", "02_comm_nvlink"):
+                    put("通信互联", f"J{row_n}", 0)
                 put("通信互联", f"L{row_n}", h)
 
             # Sheet 06: GPU算力
@@ -544,20 +534,28 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
                      "warn" if (use_stream and v < peaks["gpu_hbm3e_bw_tbs"] * 0.80) else "")
                 put("GPU算力", f"F{row_n}", v, hl,
                     f"{h}/{ent} HBM {v} TB/s ({'STREAM' if use_stream else 'copy_sm'}) 偏低 (理论 {peaks['gpu_hbm3e_bw_tbs']} TB/s)")
-                put("GPU算力", f"G{row_n}", 0)
+                if all(proven(h, f"{kind}_gpu{g}.log", "01_gpu") for kind in ("bf16", "fp8", "fp4")):
+                    put("GPU算力", f"G{row_n}", 0)
                 put("GPU算力", f"M{row_n}", f"{h} ({'GPU-STREAM' if use_stream else 'nvbandwidth-copy'})")
 
     # 7. Sheet `供电与长稳`
-    put("供电与长稳", "F18", thr["gpu_temp_max_c"], only_if_empty=True)
-    put("供电与长稳", "F19", thr["hbm_temp_max_c"], only_if_empty=True)
-    put("供电与长稳", "F20", thr["cpu_temp_max_c"], only_if_empty=True)
-    if site.get("burnin_min_seconds"):
-        hrs = round(site["burnin_min_seconds"] / 3600.0, 2)
-        put("供电与长稳", "F21", hrs, only_if_empty=(int(site["burnin_min_seconds"]) == 43200))
+    for i, k in enumerate(("gpu", "hbm", "cpu"), 18):
+        put("供电与长稳", f"F{i}", site.get("sensor_max_c", {}).get(k, thr[f"{k}_temp_max_c"]))
+    put("供电与长稳", "F21", max(12, site.get("burnin_min_seconds", 43200) / 3600))
 
-    rack_w_max = find_metric("rack_w_max")
-    if rack_w_max is not None:
-        put("供电与长稳", "G9", round(float(rack_w_max) / 1000.0, 2))
+    def extreme(key, op=max):
+        return op((m["value"] for m in all_metrics if m["name"] == key), default=None)
+
+    for num, key, op in ((9, "rack_w", max), (13, "in_c", max), (14, "out_c", max),
+                         (15, "flow", min), (16, "dp", min)):
+        val = extreme(f"{key}_{op.__name__}", op)
+        scale = 1000 if num == 9 else 1
+        if val is not None:
+            put("供电与长稳", f"G{num}", val / scale)
+            for meter in site.get("meters", []):
+                if key in meter.get("ranges", {}):
+                    put("供电与长稳", f"F{num}", meter["ranges"][key][int(op is max)] / scale)
+    put("供电与长稳", "G17", extreme("leak_events"))
     gpu_kw_peak = find_metric("burnin_gpu_total_peak_kw") or find_metric("power_gpu_total_peak_kw")
     gpu_kw_avg = find_metric("burnin_gpu_total_avg_kw") or find_metric("power_gpu_total_avg_kw")
     if gpu_kw_peak is not None:
@@ -565,9 +563,9 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
     if gpu_kw_avg is not None:
         put("供电与长稳", "J10", f"仅GPU持续均值 {gpu_kw_avg} kW")
 
-    g_tmax = find_metric("burnin_gpu_temp_max_c") or find_metric("power_gpu_temp_max_c")
-    h_tmax = find_metric("burnin_hbm_temp_max_c") or find_metric("power_hbm_temp_max_c")
-    c_tmax = find_metric("burnin_cpu_temp_max_c") or find_metric("power_cpu_temp_max_c")
+    g_tmax = max((m["value"] for m in all_metrics if m["name"] in ("burnin_gpu_temp_max_c", "power_gpu_temp_max_c")), default=None)
+    h_tmax = max((m["value"] for m in all_metrics if m["name"] in ("burnin_hbm_temp_max_c", "power_hbm_temp_max_c")), default=None)
+    c_tmax = max((m["value"] for m in all_metrics if m["name"] in ("burnin_cpu_temp_max_c", "power_cpu_temp_max_c")), default=None)
     if g_tmax is not None:
         v = float(g_tmax)
         put("供电与长稳", "G18", v, "alert" if v > thr["gpu_temp_max_c"] else ("warn" if v > 75 else ""),
@@ -586,27 +584,26 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
         put("供电与长稳", "G21", float(burn_h))
     if "04_burnin_12h" in runs_by_mod:
         b_doc = runs_by_mod["04_burnin_12h"]
-        b_res = b_doc.get("results", [])
-        reboots = sum(1 for r in b_res if r["item"] == "boot_post.log" and r["status"] != "PASS")
-        drops = sum(int(m["value"]) for m in b_doc.get("metrics", []) if m["name"] == "dropped_gpus")
-        ues = sum(int(m["value"]) for m in b_doc.get("metrics", []) if m["name"] == "volatile_ue")
-        aer_f = sum(1 for r in b_res if r["item"] == "PCIe_AER" and r["status"] == "FAIL")
-        thr_cnt = int(find_metric("burnin_thermal_throttle_events") or 0)
-        coll_err = find_metric("burnin_collective_wrong_count")
-        put("供电与长稳", "G12", reboots, "alert" if reboots > 0 else "", "烤机期间发生异常掉电/重启")
-        put("供电与长稳", "G22", reboots, "alert" if reboots > 0 else "", "非预期重启")
-        put("供电与长稳", "G23", drops, "alert" if drops > 0 else "", f"掉卡 {drops} 张")
-        put("供电与长稳", "G24", ues, "alert" if ues > 0 else "", f"新增不可纠正 ECC {ues}")
-        if coll_err is not None:
-            put("供电与长稳", "G25", int(coll_err), "alert" if int(coll_err) > 0 else "", "集合通信校验错误")
-        put("供电与长稳", "G26", aer_f, "alert" if aer_f > 0 else "", "严重 PCIe AER")
-        put("供电与长稳", "G27", thr_cnt, "alert" if thr_cnt > 0 else "", f"热保护/降频 {thr_cnt} 次")
-        put("供电与长稳", "G32", thr_cnt, "alert" if thr_cnt > 0 else "", f"非预期降频 {thr_cnt} 次")
+        for ref, item in (("G22", "boot_post.log"), ("G26", "PCIe_AER")):
+            if len(hosts) == exp_trays and all(proven(h, item, "04_burnin_12h") for h in hosts):
+                put("供电与长稳", ref, 0)
+        for ref, key, count in (("G23", "dropped_gpus", exp_trays),
+                                ("G24", "volatile_ue_delta", exp_gpus),
+                                ("G27", "burnin_thermal_throttle_events", 1)):
+            vals = {(m["host"], m["entity"]): m["value"] for m in b_doc.get("metrics", [])
+                    if m["name"] == key and m["value"] is not None}
+            if len(vals) == count:
+                put("供电与长稳", ref, sum(vals.values()), "alert" if any(vals.values()) else "", key)
+        for m in b_doc.get("metrics", []):
+            if m["name"] == "sustained_collective_errors":
+                put("供电与长稳", "G25", m["value"])
 
     rec_trays = find_metric("recovered_compute_trays")
     if rec_trays is not None:
         put("供电与长稳", "G28", int(rec_trays), "alert" if int(rec_trays) < exp_trays else "",
             f"重启恢复正常托盘 {rec_trays}/{exp_trays}")
+        same_dom = next((m["value"] for m in runs_by_mod.get("09_recovery", {}).get("metrics", [])
+                         if m["name"] == "same_domain_gpus"), None)
         if same_dom is not None:
             put("供电与长稳", "G29", int(same_dom), "alert" if int(same_dom) < exp_gpus else "",
                 f"重启后同域 GPU {same_dom}/{exp_gpus}")
@@ -642,108 +639,63 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
     ]
     for r_num, op, g_scale, sz_tag, pub_ref in nccl_rows:
         ent = f"{g_scale}GPU_{op}"
-        m_obj = find_metric_obj(f"{sz_tag}_oop_busbw", entity=ent)
-        if m_obj is None and g_scale == 72 and exp_gpus != 72:
-            # Single-tray / partial validation fallback: fill into matching scale if exact match absent
+        samples = [m for m in all_metrics if m["_mod"] == "02_comm_nvlink"
+                   and m["entity"] == ent and m["name"] == f"{sz_tag}_oop_busbw"]
+        if g_scale == 4 and {m["host"] for m in samples} != set(hosts):
             continue
-        if m_obj is not None:
+        if samples:
+            m_obj = min(samples, key=lambda m: float(m["value"]))
             bw = float(m_obj["value"])
             note = m_obj.get("note", "")
             tm = re.search(r"time_us=([\d.]+)", note)
-            wm = re.search(r"wrong=(\d+)", note)
-            wrong = int(wm[1]) if wm else 0
-            hl = "alert" if (wrong > 0 or (pub_ref and bw < pub_ref * 0.90)) else ""
+            errs = [re.search(r"\bwrong=(\d+) ip_wrong=(\d+)", m.get("note", "")) for m in samples]
+            wrong = sum(int(s[1]) + int(s[2]) for s in errs) if all(errs) else None
+            hl = "alert" if (wrong or (pub_ref and bw < pub_ref * 0.90)) else ""
             put("集合通信", f"F{r_num}", bw, hl,
                 f"{g_scale}卡 {op} {sz_tag} busbw={bw} GB/s < 复核线 {round(pub_ref*0.9,2) if pub_ref else 0}")
             if tm:
                 put("集合通信", f"G{r_num}", float(tm[1]))
-            put("集合通信", f"H{r_num}", wrong, "alert" if wrong > 0 else "", f"NCCL #wrong={wrong}")
+            put("集合通信", f"H{r_num}", wrong, "alert" if wrong else "", f"NCCL #wrong={wrong}")
 
     # 10. Sheet `外部网络` (CX-8 rows 9..80 = 18*4, BF3 rows 81..116 = 18*2)
     net_cfg = site.get("network") or []
     rdma_rails = [i for i, r in enumerate(net_cfg) if r.get("kind") == "rdma"]
     tcp_rails = [i for i, r in enumerate(net_cfg) if r.get("kind") == "tcp"]
     for h, t_idx in host_idx.items():
-        port_rates = [m for m in all_metrics if m["host"] == h and m["name"] == "negotiated_rate_gbps"]
-        port_downs = {m["entity"]: int(m["value"]) for m in all_metrics if m["host"] == h and m["name"] == "link_downed_delta"}
-        port_fecs = {m["entity"]: int(m["value"]) for m in all_metrics if m["host"] == h and m["name"] == "fec_err_delta"}
-        for cx in range(4):
-            row_n = 9 + t_idx * 4 + cx
-            if cx < len(rdma_rails):
-                r_idx = rdma_rails[cx]
-                tx = find_metric("throughput_gbps", h, f"rdma_{r_idx}_tx")
-                rx = find_metric("throughput_gbps", h, f"rdma_{r_idx}_rx")
-                lat = find_metric("rdma_8b_avg_lat_us", h, f"rdma_{r_idx}_tx") or find_metric("rdma_8b_avg_lat_us", h, f"rdma_{r_idx}_rx")
-                dev = net_cfg[r_idx].get("device", f"mlx5_{cx}")
-                p_num = net_cfg[r_idx].get("port", 1)
-                pid = f"{dev}:{p_num}"
-                rate = find_metric("negotiated_rate_gbps", h, pid) or 800.0
-                fec_d = port_fecs.get(pid, 0)
-                down_d = port_downs.get(pid, 0)
-                put("外部网络", f"E{row_n}", float(rate), "alert" if float(rate) < 800 else "", f"{h} {pid} 协商速率 {rate} < 800 Gb/s")
-                if tx is not None:
-                    put("外部网络", f"F{row_n}", float(tx), "alert" if float(tx) < thr["cx8_rdma_min_gbps"] else "",
-                        f"{h} CX{cx} 正向 {tx} < {thr['cx8_rdma_min_gbps']} Gb/s")
-                if rx is not None:
-                    put("外部网络", f"G{row_n}", float(rx), "alert" if float(rx) < thr["cx8_rdma_min_gbps"] else "",
-                        f"{h} CX{cx} 反向 {rx} < {thr['cx8_rdma_min_gbps']} Gb/s")
-                put("外部网络", f"H{row_n}", fec_d, "warn" if fec_d > 0 else "", f"{h} {pid} FEC 增量 {fec_d}")
-                put("外部网络", f"I{row_n}", down_d, "alert" if down_d > 0 else "", f"{h} {pid} 掉链 {down_d} 次")
-                put("外部网络", f"L{row_n}", f"{h} {pid}" + (f" lat={lat}us" if lat else ""))
-            elif cx < len(port_rates):
-                pr = port_rates[cx]
-                pid = pr["entity"]
-                put("外部网络", f"E{row_n}", float(pr["value"]))
-                put("外部网络", f"H{row_n}", port_fecs.get(pid, 0))
-                put("外部网络", f"I{row_n}", port_downs.get(pid, 0))
+        for kind, rails, offset, per, rate_exp, bw_exp in (
+                ("rdma", rdma_rails, 9, 4, 800, thr["cx8_rdma_min_gbps"]),
+                ("tcp", tcp_rails, 81, 2, 200, thr["bf3_tcp_port_min_gbps"])):
+            for port, idx in enumerate(rails[:per]):
+                row_n = offset + t_idx * per + port
+                cfg = net_cfg[idx]
+                if not cfg.get("device") or not cfg.get("port"):
+                    continue
+                pid = f"{cfg['device']}:{cfg['port']}"
+                for col, metric, entity, floor in (
+                        ("E", "negotiated_rate_gbps", pid, rate_exp),
+                        ("F", "throughput_gbps", f"{kind}_{idx}_tx", bw_exp),
+                        ("G", "throughput_gbps", f"{kind}_{idx}_rx", bw_exp),
+                        ("H", "fec_err_delta", pid, None), ("I", "link_downed_delta", pid, None)):
+                    val = find_metric(metric, h, entity)
+                    if val is not None:
+                        bad = val < floor if floor is not None else val != 0
+                        put("外部网络", f"{col}{row_n}", val, "alert" if bad else "", f"{h} {pid} {metric}={val}")
                 put("外部网络", f"L{row_n}", f"{h} {pid}")
 
-        for bp in range(2):
-            row_n = 81 + t_idx * 2 + bp
-            if bp < len(tcp_rails):
-                r_idx = tcp_rails[bp]
-                tx = find_metric("throughput_gbps", h, f"tcp_{r_idx}_tx")
-                rx = find_metric("throughput_gbps", h, f"tcp_{r_idx}_rx")
-                put("外部网络", f"E{row_n}", 200)
-                if tx is not None:
-                    put("外部网络", f"F{row_n}", float(tx), "alert" if float(tx) < thr["bf3_tcp_port_min_gbps"] else "",
-                        f"{h} BF-P{bp} 正向 {tx} < {thr['bf3_tcp_port_min_gbps']} Gb/s")
-                if rx is not None:
-                    put("外部网络", f"G{row_n}", float(rx), "alert" if float(rx) < thr["bf3_tcp_port_min_gbps"] else "",
-                        f"{h} BF-P{bp} 反向 {rx} < {thr['bf3_tcp_port_min_gbps']} Gb/s")
-                put("外部网络", f"H{row_n}", 0)
-                put("外部网络", f"I{row_n}", 0)
-                put("外部网络", f"L{row_n}", h)
-
-    # 11. Sheet `CPU与内存` (rows 9..44 = 18 trays × 2 sockets)
-    cfg_cores_per_sock = max(1, int(site.get("cpu_cores", 144)) // max(1, int(site.get("cpu_sockets", 2))))
+    # 11. Sheet CPU与内存. Visible NUMA size does not prove nominal capacity.
     for h, t_idx in host_idx.items():
-        cpu_fail = any(r["host"] == h and r["_mod"] in ("05_cpu", "06_memory")
-                       and r["item"] == "stress.log" and r["status"] == "FAIL" for r in all_results)
-        edac_d = int(find_metric("edac_ue_delta", h, "tray") or 0)
-        det_cores = find_metric("cpu_cores_detected", h, "tray")
-        det_socks = find_metric("cpu_sockets_detected", h, "tray") or int(site.get("cpu_sockets", 2))
-        det_mem_gib = find_metric("mem_total_gib", h, "tray")
-        cores_per_sock = (int(det_cores) // max(1, int(det_socks))) if det_cores else cfg_cores_per_sock
-        if det_mem_gib is not None:
-            soc_gib = float(det_mem_gib) / max(1, int(det_socks))
-            nom_gb = 480 if 430 <= soc_gib <= 520 else int(round(soc_gib))
-        else:
-            nom_gb = 480
-        hl_core = "alert" if cores_per_sock < cfg_cores_per_sock else (
-                  "warn" if cores_per_sock != arch["cores_per_cpu"] else "")
-        hl_mem = "alert" if nom_gb < 430 else ("warn" if nom_gb != arch["host_mem_gb_per_cpu"] else "")
-        for s in range(min(2, int(site.get("cpu_sockets", 2)))):
+        edac = [m["value"] for m in all_metrics if m["host"] == h and m["name"] == "edac_ue_delta"]
+        for s in range(2):
             row_n = 9 + t_idx * 2 + s
             ent = f"CPU{s}"
+            cores_per_sock = find_metric("node_cores", h, ent)
+            mem = find_metric("node_memory_gib", h, ent)
             fma = find_metric("single_core_fp64_fma_gops", h, ent)
             triad = find_metric("local_triad_gbs", h, ent)
             rem_triad = find_metric("remote_triad_gbs", h, ent)
-            if fma is not None or triad is not None or det_cores is not None:
-                put("CPU与内存", f"C{row_n}", cores_per_sock, hl_core,
-                    f"{h}/{ent} 在线核数 {cores_per_sock} 与 Grace 理论 {arch['cores_per_cpu']} 核不一致")
-                put("CPU与内存", f"D{row_n}", nom_gb, hl_mem,
-                    f"{h}/{ent} 单路内存 {nom_gb} GB 与 Grace 理论 {arch['host_mem_gb_per_cpu']} GB 不一致")
+            if fma is not None or triad is not None or cores_per_sock is not None:
+                put("CPU与内存", f"C{row_n}", cores_per_sock,
+                    "alert" if cores_per_sock != arch["cores_per_cpu"] else "", f"{h}/{ent} 核数异常")
                 if fma is not None:
                     v = float(fma)
                     hl = "alert" if (v < thr["grace_fma_alert_min_gops"] or (med_fma and v < med_fma * 0.90)) else (
@@ -758,28 +710,27 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
                         f"{h}/{ent} 本地 STREAM Triad {v} GB/s (理论 {peaks['grace_socket_lpddr5x_bw_gbs']} GB/s)")
                 if rem_triad is not None:
                     put("CPU与内存", f"G{row_n}", float(rem_triad))
-                put("CPU与内存", f"H{row_n}", 1 if cpu_fail else 0, "alert" if cpu_fail else "", f"{h} stress-ng 校验失败")
-                put("CPU与内存", f"I{row_n}", edac_d, "alert" if edac_d > 0 else "", f"{h} EDAC UE 增量 {edac_d}")
-                put("CPU与内存", f"L{row_n}", h)
+                if all(proven(h, "stress.log", mod) for mod in ("05_cpu", "06_memory")):
+                    put("CPU与内存", f"H{row_n}", 0)
+                if len(edac) == 2:
+                    put("CPU与内存", f"I{row_n}", sum(edac), "alert" if any(edac) else "", f"{h} EDAC UE 增长")
+                put("CPU与内存", f"L{row_n}", f"{h} NUMA {mem} GiB" if mem else h)
 
-    # 12. Sheet `存储` (rows 9..62 = 18 trays × 3 drives: D0, D1 = E1.S 3.84T; D2 = M.2 1.92T)
+    # 12. Always use the explicitly verified slot and namespace.
     for h, t_idx in host_idx.items():
-        cap_metrics = [m for m in all_metrics if m["host"] == h and m["name"] == "capacity_tb"]
-        if not cap_metrics:
-            continue
-        # Sort larger data drives (>= 3.0 TB) into D0/D1, smaller OS drive (< 3.0 TB) into D2
-        data_d = [m for m in cap_metrics if float(m["value"]) >= 2.8]
-        sys_d = [m for m in cap_metrics if float(m["value"]) < 2.8]
-        ordered = (data_d[:2] + sys_d[:1]) if (data_d and sys_d) else cap_metrics[:3]
-        fio_r = [m for m in all_metrics if m["host"] == h and m["name"] == "fio_read_gbs"]
-        fio_w = [m for m in all_metrics if m["host"] == h and m["name"] == "fio_write_gbs"]
-        fio_rr = [m for m in all_metrics if m["host"] == h and m["name"] == "fio_randread_iops"]
-
-        for slot_i, cm in enumerate(ordered[:3]):
-            # If only 1 OS drive and 0 data drives, put in D2; else slot_i
-            actual_slot = 2 if (len(ordered) == 1 and float(cm["value"]) < 2.8) else slot_i
+        for actual_slot in range(3):
+            devices = {m["entity"] for m in all_metrics if m["host"] == h and m["name"] == "slot"
+                       and m["value"] == f"D{actual_slot}"}
+            if len(devices) != 1:
+                continue
+            dev_path = devices.pop()
+            cm = find_metric_obj("capacity_tb", h, dev_path)
+            if not cm:
+                continue
             row_n = 9 + t_idx * 3 + actual_slot
-            dev_path = cm["entity"]
+            fio_r = find_metric("fio_read_gbs", h, dev_path)
+            fio_w = find_metric("fio_write_gbs", h, dev_path)
+            fio_rr = find_metric("fio_randread_iops", h, dev_path)
             ctrl = re.match(r"/dev/(nvme\d+)", dev_path)
             ctrl_name = ctrl[1] if ctrl else dev_path
             cap_v = float(cm["value"])
@@ -796,17 +747,17 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
             if lanes is not None:
                 put("存储", f"G{row_n}", int(lanes),
                     "alert" if int(lanes) < 4 else "", f"{h}/{ctrl_name} PCIe 通道 x{lanes} < x4")
-            if fio_r:
-                rv = float(fio_r[min(slot_i, len(fio_r) - 1)]["value"])
+            if fio_r is not None:
+                rv = float(fio_r)
                 ref_r = thr["nvme_m2_seq_read_ref_gbs"] if actual_slot == 2 else thr["nvme_e1s_seq_read_ref_gbs"]
                 put("存储", f"H{row_n}", rv,
                     "alert" if rv < ref_r * thr["nvme_seq_read_ratio_min"] else "",
                     f"{h}/{ctrl_name} 顺序读 {rv} GB/s < 复核线 {round(ref_r*0.8, 2)} GB/s")
-            if actual_slot < 2 and fio_w:
-                wv = float(fio_w[min(slot_i, len(fio_w) - 1)]["value"])
+            if actual_slot < 2 and fio_w is not None:
+                wv = float(fio_w)
                 put("存储", f"I{row_n}", wv)
-            if fio_rr:
-                rrv = float(fio_rr[min(slot_i, len(fio_rr) - 1)]["value"])
+            if fio_rr is not None:
+                rrv = float(fio_rr)
                 put("存储", f"J{row_n}", round(rrv, 1))
             if smart_a is not None:
                 put("存储", f"K{row_n}", int(smart_a), "alert" if int(smart_a) > 0 else "", f"{h}/{ctrl_name} SMART 告警")
@@ -823,7 +774,7 @@ def generate_session_excel(session_dir: Path, template_path: Path = None, out_pa
     if not tpl.is_file():
         return None
     runs_by_mod = collect_session_runs(session_dir)
-    if not runs_by_mod:
+    if not runs_by_mod or any(d.get("scope") != "rack" for d in runs_by_mod.values()):
         return None
     spec_doc = specs.load_specs()
     plan, highlights = build_autofill_plan(runs_by_mod, spec_doc)
@@ -870,11 +821,22 @@ def generate_session_excel(session_dir: Path, template_path: Path = None, out_pa
 
     entries["xl/styles.xml"] = ET.tostring(styles_root, encoding="utf-8", xml_declaration=True)
 
+    # A manually edited or older workbook must stay byte-for-byte intact.
+    base = dest
+    i = 0
+    while dest.exists():
+        sig = dest.with_suffix(".auto.sha256")
+        if sig.is_file() and sig.read_text().strip() == hashlib.sha256(dest.read_bytes()).hexdigest():
+            break
+        i += 1
+        dest = base.with_name(f"{base.stem}_自动更新{i}.xlsx")
     tmp = dest.with_suffix(".xlsx.part")
     with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         for name, payload in entries.items():
             zout.writestr(name, payload)
     tmp.replace(dest)
+    dest.with_suffix(".auto.sha256").write_text(hashlib.sha256(dest.read_bytes()).hexdigest(), encoding="ascii")
+    (session_dir / "auto_workbook.txt").write_text(dest.name, encoding="utf-8")
 
     # Also save highlights JSON alongside so report_gen can list every highlighted Excel cell
     (session_dir / "excel_highlights.json").write_text(

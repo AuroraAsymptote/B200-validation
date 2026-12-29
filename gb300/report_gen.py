@@ -8,6 +8,8 @@ risks and action items in `.md` and `.txt` formats.
 import argparse
 import datetime as dt
 import json
+import os
+import re
 from pathlib import Path
 import statistics
 import sys
@@ -57,6 +59,35 @@ def _metric_stats(all_metrics, name, entity_filter=None):
     }
 
 
+def hardware_coverage(runs):
+    """Count measured entities, independently of their performance verdicts."""
+    hosts = list(next(iter(runs.values()))["trays"])
+    rows = []
+    for module, label, expected, keys in (
+            ("01_gpu", "GPU", 4, ("bf16_median_tflops", "fp8_median_tflops", "fp4_median_tflops",
+                                   "hbm_stream_triad_tbs", "hbm_copy_sm_gbs", "c2c_h2d_gbs", "c2c_d2h_gbs")),
+            ("05_cpu", "Grace", 2, ("single_core_fp64_fma_gops",)),
+            ("05_cpu", "核", 144, ("core_fp64_fma_gops",)),
+            ("06_memory", "内存", 2, ("local_triad_gbs",)),
+            ("07_storage", "NVMe", 3, ("fio_read_gbs", "fio_randread_iops")),
+            ("08_network", "网口", 6, ("negotiated_rate_gbps", "fec_err_delta", "link_downed_delta")),
+            ("04_burnin_12h", "长稳 GPU", 4, ("burnin_power_avg_w",))):
+        if module not in runs:
+            continue
+        by_host = {h: {} for h in hosts}
+        for m in runs[module].get("metrics", []):
+            if m["host"] in by_host and m["value"] is not None:
+                by_host[m["host"]].setdefault(m["entity"], set()).add(m["name"])
+        for h, entities in by_host.items():
+            seen = {e for e, names in entities.items() if set(keys) <= names}
+            missing = []
+            if label in ("GPU", "长稳 GPU", "Grace", "内存", "核"):
+                have = {int(re.search(r"(\d+)$", e)[1]) for e in seen}
+                missing = sorted(set(range(expected)) - have)
+            rows.append((label, h, len(seen), expected, missing))
+    return rows
+
+
 def generate_session_report(session_dir: Path):
     """Generate deterministic Markdown & plain-text acceptance summary reports."""
     session_dir = Path(session_dir).resolve()
@@ -69,15 +100,9 @@ def generate_session_report(session_dir: Path):
     peaks = spec_doc["theoretical_peaks"]
     thr = spec_doc["review_thresholds"]
 
-    # Ensure Excel highlights are fresh if template exists
-    hl_path = session_dir / "excel_highlights.json"
-    if hl_path.is_file():
-        try:
-            highlights = json.loads(hl_path.read_text(encoding="utf-8"))
-        except Exception:
-            _, highlights = excel_report.build_autofill_plan(runs_by_mod, spec_doc)
-    else:
-        _, highlights = excel_report.build_autofill_plan(runs_by_mod, spec_doc)
+    rack = all(d.get("scope") == "rack" for d in runs_by_mod.values())
+    scope = "整柜验收" if rack else "部件功能验证（不作为整柜验收结论）"
+    highlights = excel_report.build_autofill_plan(runs_by_mod, spec_doc)[1] if rack else []
 
     all_metrics = []
     failures = []
@@ -110,7 +135,16 @@ def generate_session_report(session_dir: Path):
 
     executed_mods = [m for m in ALL_MODULES if m in runs_by_mod]
     unrun_mods = [m for m in ALL_MODULES if m not in runs_by_mod]
-    overall_status = ck.worst(runs_by_mod[m]["status"] for m in executed_mods)
+    coverage = hardware_coverage(runs_by_mod) if rack else []
+    statuses = [runs_by_mod[m]["status"] for m in executed_mods]
+    gaps = [row for row in coverage if row[2] != row[3] or row[4]]
+    if gaps:
+        statuses.append("INCOMPLETE")
+    if unrun_mods or mandatory_skips or any(not r.get("optional") for r in incompletes) or not rack:
+        statuses.append("INCOMPLETE")
+    if any(r["status"] == "FAIL" for r in failures):
+        statuses.append("FAIL")
+    overall_status = ck.worst(statuses)
 
     # Build Theoretical vs Measured Comparison Rows
     comp_rows = []
@@ -207,10 +241,11 @@ def generate_session_report(session_dir: Path):
     add_comp("C2C互联", "NVLink-C2C D2H 单向带宽", "GB/s", peaks["c2c_gpu_unidir_gbs"], thr["c2c_unidir_alert_min_gbs"],
              _metric_stats(all_metrics, "c2c_d2h_sm_gbs") or _metric_stats(all_metrics, "c2c_d2h_gbs"), None, True)
 
-    add_comp("集合通信", "NCCL AllReduce (8 GiB)", "GB/s", peaks["nvlink_gpu_unidir_gbs"], thr["nccl_72gpu_8g_allreduce_min_gbs"],
-             _metric_stats(all_metrics, "8G_oop_busbw", lambda e: e.endswith("_allreduce")), None, True)
-    add_comp("集合通信", "NCCL AlltoAll (8 GiB)", "GB/s", peaks["nvlink_gpu_unidir_gbs"], None,
-             _metric_stats(all_metrics, "8G_oop_busbw", lambda e: e.endswith("_alltoall")), None, True)
+    for n in (4, 8, 64, 72):
+        for op in ("allreduce", "alltoall", "allgather", "reduce_scatter"):
+            ref = thr["nccl_72gpu_8g_allreduce_min_gbs"] if n == 72 and op == "allreduce" else None
+            add_comp("集合通信", f"NCCL {n} GPU {op} (8 GiB)", "GB/s", peaks["nvlink_gpu_unidir_gbs"], ref,
+                     _metric_stats(all_metrics, "8G_oop_busbw", lambda e: e == f"{n}GPU_{op}"), None, True)
 
     add_comp("外部网络", "CX-8 GPUDirect RDMA 单轨吞吐", "Gb/s", arch["cx8_rate_gbps"], thr["cx8_rdma_min_gbps"],
              _metric_stats(all_metrics, "throughput_gbps", lambda e: e.startswith("rdma_")), None, True)
@@ -221,6 +256,10 @@ def generate_session_report(session_dir: Path):
     add_comp("外部网络", "BF3 B3240 TCP 单口吞吐", "Gb/s", arch["bf3_port_rate_gbps"], thr["bf3_tcp_port_min_gbps"],
              _metric_stats(all_metrics, "throughput_gbps", lambda e: e.startswith("tcp_")), None, True)
 
+    add_comp("外部网络", "BF3 双口并发总吞吐", "Gb/s", arch["bf3_port_rate_gbps"] * 2, 360,
+             _metric_stats(all_metrics, "concurrent_tcp_total_gbps"), None, True)
+    add_comp("CPU与内存", "Grace 全核并发时逐核 FMA", "Gop/s", peaks["grace_single_core_fp64_fma_gops"], None,
+             _metric_stats(all_metrics, "core_fp64_fma_gops"), None, True)
     add_comp("CPU与内存", "Grace 单核 FP64 SIMD FMA", "Gop/s", peaks["grace_single_core_fp64_fma_gops"], thr["grace_fma_alert_min_gops"],
              _metric_stats(all_metrics, "single_core_fp64_fma_gops"), None, True)
     add_comp("CPU与内存", "单颗 Grace 本地 STREAM Triad", "GB/s", peaks["grace_socket_lpddr5x_bw_gbs"], thr["grace_local_triad_alert_min_gbs"],
@@ -286,18 +325,18 @@ def generate_session_report(session_dir: Path):
 
     ts_tag = session_dir.name.removeprefix("session_")
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    xlsx_files = sorted(session_dir.glob("GB300_NVL72_验收记录表_*.xlsx"))
-    xlsx_name = xlsx_files[-1].name if xlsx_files else "未生成"
+    book = session_dir / "auto_workbook.txt"
+    xlsx_name = book.read_text(encoding="utf-8").strip() if rack and book.is_file() else "未生成"
     inv_files = sorted(session_dir.glob("GB300_NVL72_软硬件配置与版本清册_*.md"))
     inv_name = inv_files[-1].name if inv_files else "待运行 00_env 生成"
 
     # Build Markdown report
     md = []
-    md.append(f"# NVIDIA GB300 NVL72 整柜验收自动总结报告")
+    md.append(f"# NVIDIA GB300 NVL72 {scope}自动总结报告")
     md.append("")
     md.append(f"- **生成时间**：`{now_str}`（由规则引擎程序确定性生成，零 AI 推断）")
     md.append(f"- **会话目录**：`{session_dir.name}`")
-    md.append(f"- **已执行模块当前总评**：**`{overall_status}`**（已测 {len(executed_mods)}/{len(ALL_MODULES)} 个模块，失败/错误记录 {len(failures)} 条，必测跳过 {len(mandatory_skips)} 条，Excel 偏差高亮 {len(highlights)} 处）")
+    md.append(f"- **整柜自动检查总评**：**`{overall_status}`**（已测 {len(executed_mods)}/{len(ALL_MODULES)} 个模块，失败/错误记录 {len(failures)} 条，必测跳过 {len(mandatory_skips)} 条，Excel 偏差高亮 {len(highlights)} 处）")
     md.append(f"- **软硬件版本与型号清册**：`{inv_name}`")
     md.append(f"- **自动回填验收表格**：`{xlsx_name}`（红底粗体=不达标/严重偏离理论基线；黄底粗体=轻度偏离需复核）")
     md.append(f"- **理论规格依据文件**：`configs/gb300_theoretical_specs.json`")
@@ -305,8 +344,8 @@ def generate_session_report(session_dir: Path):
 
     md.append("## 一、重点关注与优先处置事项（Executive Attention）")
     md.append("")
-    if not attention_p0 and not attention_p1 and not attention_p2:
-        md.append("- **全部 10 大验收模块均已执行通过，且所有实测指标均符合 GB300 NVL72 理论峰值比例与一致性要求，零硬件误码与偏差高亮。**")
+    if overall_status == "PASS" and not attention_p0 and not attention_p1 and not attention_p2:
+        md.append("- **自动检查已通过。人工凭证与未回填项须独立核签。**")
     else:
         if attention_p0:
             md.append(f"### 1. 失败 / 错误 / 证据不完整项（共 {len(attention_p0)} 项 — 必须解决后方可签收）")
@@ -345,6 +384,16 @@ def generate_session_report(session_dir: Path):
         md.append(f"| `{mod}` | {title} | **`{doc['status']}`** | {c_str} | {o_str} | `{doc.get('_source_dir','')}` |")
     md.append("")
 
+    if coverage:
+        md.extend(["### 硬件实测覆盖", "", "数量只表示已取得测量值，合格性见模块判定。", "",
+                   "| 对象 | 实测 / 应测 | 缺测托盘及本机编号 |", "|---|---|---|"])
+        for label in dict.fromkeys(row[0] for row in coverage):
+            measured = sum(row[2] for row in coverage if row[0] == label)
+            total = sum(row[3] for row in coverage if row[0] == label)
+            missing = [f"{h} ({n}/{expected}) " + (",".join(map(str, ids)) if n else "全缺")
+                       for k, h, n, expected, ids in gaps if k == label]
+            md.append(f"| {label} | {measured}/{total} | {'、'.join(missing) or '无'} |")
+        md.append("")
     md.append("## 三、实测结果 vs GB300 NVL72 理论峰值与验收复核线对照表")
     md.append("")
     md.append("| 类别 | 关键参数指标 | 单位 | GB300 理论峰值 | 验收复核线 | 本次实测值 | 占理论峰值比 | 个体离散度 / 慢卡比 | 判定评估 |")
@@ -372,15 +421,16 @@ def generate_session_report(session_dir: Path):
     # Plain-text version for direct terminal reading (`cat` / `less`)
     txt = []
     txt.append("=" * 88)
-    txt.append(f"  NVIDIA GB300 NVL72 整柜验收自动总结报告  ({now_str})")
+    txt.append(f"  NVIDIA GB300 NVL72 {scope}自动总结报告  ({now_str})")
     txt.append("=" * 88)
     txt.append(f"会话目录     : {session_dir}")
-    txt.append(f"当前总评     : {overall_status}  (已执行 {len(executed_mods)}/{len(ALL_MODULES)} 模块, 失败/错误 {len(failures)} 项, 偏差高亮 {len(highlights)} 处)")
+    txt.append(f"范围         : {scope}")
+    txt.append(f"整柜自动总评     : {overall_status}  (已执行 {len(executed_mods)}/{len(ALL_MODULES)} 模块, 失败/错误 {len(failures)} 项, 偏差高亮 {len(highlights)} 处)")
     txt.append(f"回填验收表格 : {session_dir / xlsx_name}")
     txt.append("-" * 88)
     txt.append("[一、重点关注事项]")
-    if not (attention_p0 or attention_p1 or attention_p2):
-        txt.append("  * 全部 10 大模块均已通过，无硬件错误、无性能基线偏离。")
+    if overall_status == "PASS" and not (attention_p0 or attention_p1 or attention_p2):
+        txt.append("  * 自动检查已通过。人工凭证与未回填项须独立核签。")
     for p_title, items in (("P0 失败/错误/未完成", attention_p0),
                            ("P1 理论值偏差与慢卡预警", attention_p1),
                            ("P2 未测模块与必测跳过", attention_p2)):
@@ -391,6 +441,8 @@ def generate_session_report(session_dir: Path):
             if len(items) > 25:
                 txt.append(f"     ... 其余 {len(items) - 25} 项见 Markdown 报告与 Excel 高亮单元格")
     txt.append("-" * 88)
+    for key, h, n, expected, ids in gaps:
+        txt.append(f"  缺测 {key} {h} {n}/{expected} 编号 {ids if n else '全缺'}")
     txt.append("[二、模块完成情况]")
     for mod in ALL_MODULES:
         t = specs.module_title(mod)
@@ -423,7 +475,7 @@ def main(argv=None):
     if args.session_dir:
         target = Path(args.session_dir).resolve()
     else:
-        rep_base = Path(specs.REPO_ROOT / "reports")
+        rep_base = Path(os.environ.get("REPORT_DIR", specs.REPO_ROOT / "reports"))
         sessions = sorted([d for d in rep_base.glob("session_*") if d.is_dir()],
                           key=lambda p: p.stat().st_mtime_ns)
         if not sessions:
