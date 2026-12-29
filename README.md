@@ -1,4 +1,6 @@
-# GB300 NVL72 整柜验收
+# gb300-test · GB300 NVL72 整柜验收
+
+从 GitHub 选择 **Code → Download ZIP**，把下载的 ZIP 原样转发即可。收到 ZIP 后按下面的步骤操作，无需安装 Git 或改文件名。ZIP 包含测试程序，镜像和软件要在联网电脑上下载一次。
 
 **联网电脑下载一次 → 18 台计算托盘各装一次 → 从第一台托盘（T01）启动整柜测试 → 重启后复验 → 回传两个文件。**
 
@@ -6,57 +8,65 @@
 
 ## 1. 提前下载和打包
 
-### 在一台能上网的 Ubuntu 24.04 电脑上下载
+### 在联网电脑上解压程序
 
-准备机可以是 x86_64 或 ARM64。第一次使用，打开 Bash 执行下面这段。如果已经在 `~/gb300_accept` 放好最新代码、装好下载工具，跳过这段。
+用一台能上网的 Ubuntu 24.04 电脑（x86_64 或 ARM64）。新建一个空文件夹，**只放收到的那一个 ZIP**，在这个文件夹里打开 Bash，执行下面这段。
 
 ```bash
 sudo apt-get update &&
-sudo apt-get install -y git ca-certificates curl python3 apt-utils ubuntu-keyring openssh-client skopeo &&
-git clone https://github.com/AuroraAsymptote/B200-validation.git ~/gb300_accept
+sudo apt-get install -y libarchive-tools ca-certificates curl python3 apt-utils ubuntu-keyring openssh-client skopeo &&
+mkdir ~/gb300-test &&
+bsdtar -xf ./*.zip --strip-components 1 -C ~/gb300-test &&
+cd ~/gb300-test &&
+bash run_gb300.sh --list
 ```
 
-**下载用下面这段，镜像和软件一起下。** 如果 NGC 要求登录，先执行 `skopeo login nvcr.io`。
+看到 00～09 共 10 项，说明程序已解压到 **`~/gb300-test/`**。不管 ZIP 最外层的文件夹叫什么，入口都是 `~/gb300-test/run_gb300.sh`。已解压好同一版程序的，直接从下一步开始。
+
+### 下载镜像和软件
+
+在这台电脑上执行下面的命令。如果 NGC 要求登录，先执行 `skopeo login nvcr.io`。
 
 ```bash
-cd ~/gb300_accept &&
+cd ~/gb300-test &&
 bash run_gb300.sh --download --all-with-images &&
 echo "下载完成，校验通过"
 ```
 
-**看到最后一行“下载完成，校验通过”再打包。** 脚本会自动检查文件、镜像和依赖。没看到这句话，先看报错，按[下载失败或中断](docs/测试详细手册.md#下载失败或中断)处理。无需再克隆仓库。
+**看到最后一行“下载完成，校验通过”再打包。** 脚本会自动检查文件、镜像和依赖。没看到这句话，先看报错，按[下载失败或中断](docs/测试详细手册.md#下载失败或中断)处理。不用重新解压。
 
 | 要准备什么 | 谁来准备 | 放在哪里 |
 |---|---|---|
-| 3 个 ARM64 镜像，HPC-Benchmarks 26.11、PyTorch 26.12-py3、DCGM 4.8.0-ubuntu24.04 | 脚本自动下载 | `~/gb300_accept/offline_bundle/images/` |
+| 3 个 ARM64 镜像，HPC-Benchmarks 26.11、PyTorch 26.12-py3、DCGM 4.8.0-ubuntu24.04 | 脚本自动下载 | `~/gb300-test/offline_bundle/images/` |
 | DCGM 4.8.0-2、Ubuntu 工具及依赖、测试程序源码 | 脚本自动下载 | 同一 `offline_bundle/` 下的 `debs/`、`apt_arm64/`、`sources/` |
 | Ubuntu 24.04 ARM64（64 KiB 页）、GPU 驱动、配套 IMEX、CUDA 13 开发工具、DOCA/OFED、Docker、NVIDIA Container Toolkit、SSH 和固件 | **现场提前装好**，下载脚本不含这些 | 18 台计算托盘，版本见[依赖清单](docs/测试详细手册.md#离线依赖清单) |
 
-### 在这台电脑上打包
+### 把程序和依赖一起带到现场
+
+下载校验通过后，在联网电脑执行下面这段。它会把整个 `gb300-test/` 目录打成一个离线包。
 
 ```bash
-cd ~/gb300_accept &&
-mkdir -p ~/gb300-media &&
-git archive --format=tar.gz --output="$HOME/gb300-media/gb300_code.tar.gz" HEAD &&
-tar -cf ~/gb300-media/gb300_offline.tar offline_bundle &&
-(cd ~/gb300-media && sha256sum gb300_code.tar.gz gb300_offline.tar > gb300_install.sha256 && ls -lh)
+cd ~ &&
+tar -cf gb300-test-offline.tar gb300-test &&
+sha256sum gb300-test-offline.tar > gb300-test-offline.tar.sha256 &&
+ls -lh gb300-test-offline.tar gb300-test-offline.tar.sha256
 ```
 
-把 `~/gb300-media/` 里的 **3 个文件**原样复制到每台托盘的 `/srv/gb300-media/`。每台都应有 `gb300_code.tar.gz`、`gb300_offline.tar` 和 `gb300_install.sha256`。不用再单独拷贝镜像或源码。
+把最后列出的 **`gb300-test-offline.tar` 和 `gb300-test-offline.tar.sha256`** 从主目录复制到每台托盘的 `/srv/gb300-media/`。原始 ZIP 留在联网电脑上。
 
 ## 2. 安装、测试和回传结果
 
 ### 第一步　18 台托盘各装一次
 
-**安装需要 root 或 sudo。** 确认其他任务已停，安装目录为空或尚未创建。每台执行下面这段，确认两个压缩包都显示 `OK`，并看到“解压完成”。
+**安装需要 root 或 sudo。** 确认其他任务已停，`/opt/gb300-test/` 为空或尚未创建。每台执行下面这段，确认校验显示 `OK`，并看到“解压完成”。
 
 ```bash
 cd /srv/gb300-media &&
-sha256sum -c gb300_install.sha256 &&
-sudo mkdir -p /opt/gb300_accept &&
-sudo tar -xzf gb300_code.tar.gz -C /opt/gb300_accept &&
-sudo tar -xf gb300_offline.tar -C /opt/gb300_accept &&
-cd /opt/gb300_accept &&
+sha256sum -c gb300-test-offline.tar.sha256 &&
+sudo mkdir -p /opt &&
+sudo tar --no-same-owner -xf gb300-test-offline.tar -C /opt &&
+cd /opt/gb300-test &&
+test -f run_gb300.sh &&
 echo "解压完成"
 ```
 
@@ -74,7 +84,7 @@ echo "解压完成"
 **测试可以用普通账号。** 账号要能免密 SSH 到全部 18 台（含自己），能运行 Docker、读取硬件信息和系统日志，能写入配置、日志及报告。下例假设各机账号同名。权限不足时先看[账号和内网](docs/测试详细手册.md#账号和内网)。
 
 ```bash
-cd /opt/gb300_accept
+cd /opt/gb300-test
 umask 077
 cp -n configs/hosts.txt.example configs/hosts.txt
 cp -n configs/site.example.json configs/site.json
@@ -112,7 +122,7 @@ sed -n '/模块完成情况/,+10p' "reports/session_$SESSION_ID/GB300_NVL72_验�
 脚本不会重启机器。按获批流程完成重启，等网络、存储和 GPU 服务恢复。用原账号登录 T01，按需重新输入[仪表凭证](docs/测试详细手册.md#供电液冷与告警)。**不要再跑 `--full` 或 00**，否则要从头测。
 
 ```bash
-cd /opt/gb300_accept
+cd /opt/gb300-test
 export SSH_USER="$(id -un)"
 read -r -p '输入重启前的测试编号，例如 20261229_083000 > ' SESSION_ID
 export SESSION_ID
@@ -139,7 +149,7 @@ bash run_gb300.sh --pack "$SESSION" &&
 echo "校验通过，请回传以下两个文件" && realpath "$pkg" "$pkg.sha256")
 ```
 
-最后会打印两个完整路径，默认都在 **`/opt/gb300_accept/reports/`**。把列出的 `.tar.gz` 结果包和 `.tar.gz.sha256` 校验文件一起回传。报告、Excel 和原始日志已装在包里。
+最后会打印两个完整路径，默认都在 **`/opt/gb300-test/reports/`**。把列出的 `.tar.gz` 结果包和 `.tar.gz.sha256` 校验文件一起回传。报告、Excel 和原始日志已装在包里。
 
 ## 3. 注意事项
 
