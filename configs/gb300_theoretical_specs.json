@@ -72,6 +72,7 @@
     "rack_typical_full_load_kw_range": [132.0, 145.0]
   },
   "review_thresholds": {
+    "gpu_visible_mem_min_mib": 260000,
     "sut_intra_tray_p2p_min_gbs": 800.0,
     "mut_rack_all_pairs_p2p_min_gbs": 650.0,
     "mut_healthy_empirical_gbs": 780.0,

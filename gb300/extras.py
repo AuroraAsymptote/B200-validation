@@ -38,10 +38,19 @@ def environment(run, recovery):
         def cuda(t):
             release = re.search(r"release (\d+)\.(\d+)", t)
             return ck.verdict(int(release[1]) >= 13, release[0])
-        run.cmd(h, "lscpu.log", ["lscpu"],
-                lambda t: cpu_info(t, run.site["cpu_cores"], run.site["cpu_sockets"]))
-        run.cmd(h, "meminfo.log", ["cat", "/proc/meminfo"],
-                lambda t: memory(t, run.site["mem_min_gib"]))
+        lscpu_raw = run.cmd(h, "lscpu.log", ["lscpu"],
+                            lambda t: cpu_info(t, run.site["cpu_cores"], run.site["cpu_sockets"]))
+        mem_raw = run.cmd(h, "meminfo.log", ["cat", "/proc/meminfo"],
+                          lambda t: memory(t, run.site["mem_min_gib"]))
+        if lscpu_raw:
+            fields = dict(s.split(":", 1) for s in lscpu_raw.splitlines() if ":" in s)
+            if fields.get("CPU(s)", "").strip().isdigit() and fields.get("Socket(s)", "").strip().isdigit():
+                run.metric("09_cpu_memory", h, "tray", "cpu_cores_detected", int(fields["CPU(s)"].strip()))
+                run.metric("09_cpu_memory", h, "tray", "cpu_sockets_detected", int(fields["Socket(s)"].strip()))
+        if mem_raw:
+            mm = re.search(r"MemTotal:\s+(\d+)", mem_raw)
+            if mm:
+                run.metric("09_cpu_memory", h, "tray", "mem_total_gib", round(int(mm[1]) / 2**20, 2), "GiB")
         run.cmd(h, "page_size.log", ["getconf", "PAGESIZE"],
                 lambda s: ck.verdict(int(s) == run.site["page_size"], s.strip()))
         def check_services(t):
@@ -93,7 +102,16 @@ done
             run.metric("02_inventory", h, "tray", "active_nvlink_endpoints", tray_links)
             with run.lock:
                 total_active_links += tray_links
-        run.cmd(h, "nvme.json", ["nvme", "list", "-o", "json"], allow_skip=True)
+        nvme_env_raw = run.cmd(h, "nvme.json", ["nvme", "list", "-o", "json"], allow_skip=True)
+        if nvme_env_raw:
+            try:
+                devs = json.loads(nvme_env_raw).get("Devices", [])
+                e1s_n = sum(1 for d in devs if (d.get("PhysicalSize") or d.get("UsedBytes") or 0) / 1e12 >= 2.8)
+                m2_n = sum(1 for d in devs if 0 < (d.get("PhysicalSize") or d.get("UsedBytes") or 0) / 1e12 < 2.8)
+                run.metric("02_inventory", h, "tray", "e1s_drives_detected", e1s_n)
+                run.metric("02_inventory", h, "tray", "m2_drives_detected", m2_n)
+            except Exception:
+                pass
         pci_raw = run.cmd(h, "pci.log", ["lspci", "-nn"])
         run.cmd(h, "dmidecode.log", ["dmidecode", "-t", "bios", "-t", "system"],
                 optional=True, allow_skip=True)
@@ -120,7 +138,13 @@ done
 '''), optional=True, allow_skip=True)
         if pci_raw:
             mlx_funcs = len(re.findall(r"15b3:", pci_raw, re.I))
+            cx8_pf = len(re.findall(r"(?:ConnectX-8|15b3:1023)\b", pci_raw, re.I))
+            bf3_pf = len(re.findall(r"(?:BlueField-3|15b3:a2dc)\b", pci_raw, re.I))
             run.metric("02_inventory", h, "tray", "mellanox_pci_funcs", mlx_funcs)
+            if cx8_pf:
+                run.metric("02_inventory", h, "tray", "cx8_pci_funcs", cx8_pf)
+            if bf3_pf:
+                run.metric("02_inventory", h, "tray", "bf3_pci_funcs", bf3_pf)
         ib_rows = [s for s in nic_fw_raw.splitlines() if " | fw=" in s]
         if ib_rows:
             run.metric("02_inventory", h, "tray", "ib_rdma_devices", len(ib_rows))
@@ -134,6 +158,10 @@ done
             run.metric("02_inventory", h, "tray", "driver_version", cards[0][4].strip())
         if toolkit:
             cm = re.search(r"release\s+([\d.]+)", toolkit)
+            if cm:
+                run.metric("02_inventory", h, "tray", "cuda_version", cm[1])
+        elif fab_raw:
+            cm = re.search(r"<cuda_version>\s*([\d.]+)\s*</cuda_version>", fab_raw)
             if cm:
                 run.metric("02_inventory", h, "tray", "cuda_version", cm[1])
         if not recovery:
@@ -287,10 +315,19 @@ def host_stress(run, h, cpu, values, fma_values=None):
     duration = run.site["stress_seconds"]
     sockets = run.site["cpu_sockets"]
     cores_per_socket = max(1, run.site["cpu_cores"] // max(1, sockets))
-    run.cmd(h, "lscpu.log", ["lscpu"],
-            lambda t: cpu_info(t, run.site["cpu_cores"], sockets))
-    run.cmd(h, "meminfo.log", ["cat", "/proc/meminfo"],
-            lambda t: memory(t, run.site["mem_min_gib"]))
+    lscpu_raw = run.cmd(h, "lscpu.log", ["lscpu"],
+                        lambda t: cpu_info(t, run.site["cpu_cores"], sockets))
+    mem_raw = run.cmd(h, "meminfo.log", ["cat", "/proc/meminfo"],
+                      lambda t: memory(t, run.site["mem_min_gib"]))
+    if lscpu_raw:
+        fields = dict(s.split(":", 1) for s in lscpu_raw.splitlines() if ":" in s)
+        if fields.get("CPU(s)", "").strip().isdigit() and fields.get("Socket(s)", "").strip().isdigit():
+            run.metric("09_cpu_memory", h, "tray", "cpu_cores_detected", int(fields["CPU(s)"].strip()))
+            run.metric("09_cpu_memory", h, "tray", "cpu_sockets_detected", int(fields["Socket(s)"].strip()))
+    if mem_raw:
+        mm = re.search(r"MemTotal:\s+(\d+)", mem_raw)
+        if mm:
+            run.metric("09_cpu_memory", h, "tray", "mem_total_gib", round(int(mm[1]) / 2**20, 2), "GiB")
     numa_raw = run.cmd(h, "numa.log", ["numactl", "--hardware"], allow_skip=True)
     edac_pre = run.cmd(h, "edac_pre.log", bash('''
 shopt -s nullglob
