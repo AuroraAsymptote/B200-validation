@@ -130,6 +130,12 @@ done
         kernel = run.cmd(h, "kernel.log", ["uname", "-r"])
         dcgm = run.cmd(h, "dcgm.log", ["dcgmi", "-v"], version, allow_skip=True)
         toolkit = run.cmd(h, "nvcc.log", ["nvcc", "--version"], cuda, allow_skip=True)
+        if cards and len(cards[0]) >= 5:
+            run.metric("02_inventory", h, "tray", "driver_version", cards[0][4].strip())
+        if toolkit:
+            cm = re.search(r"release\s+([\d.]+)", toolkit)
+            if cm:
+                run.metric("02_inventory", h, "tray", "cuda_version", cm[1])
         if not recovery:
             def tools(t):
                 missing = [s for s in t.splitlines() if s.startswith("MISSING ")]
@@ -237,11 +243,15 @@ done
     if recovery:
         prior = run.site["baseline"]
         if not prior:
-            choices = sorted(
-                list(run.report.glob("00_env/gb300_00_env_*.json"))
-                + list(run.report.glob("gb300_00_env_*.json")),
-                key=lambda p: p.name,
+            candidates = (
+                list(run.session_dir.glob("*00_env*/run_data.json"))
+                + list(run.report.glob("session_*/*00_env*/run_data.json"))
+                + list(run.report.glob("00_env*/run_data.json"))
+                + list(run.report.glob("00_env/gb300_00_env_*.json"))
+                + list(run.report.glob("gb300_00_env_*.json"))
             )
+            choices = sorted({p.resolve() for p in candidates if p.is_file()},
+                             key=lambda p: (p.stat().st_mtime_ns, str(p)))
             if not choices:
                 run.add(HEAD, "baseline", ("INCOMPLETE", "先运行 00 保存重启前基线"))
                 return
@@ -345,10 +355,28 @@ fi
                                   "OMP_PROC_BIND=spread", run.site["stream_bin"]],
                 lambda t: parse_stream(t, "tray_triad_gbs", True, "tray"), 900, allow_skip=True)
         for s in range(sockets):
+            # On 72-core Grace Neoverse V2 sockets, 36 spread threads often achieve higher
+            # peak LPDDR5X Triad than 72 threads due to reduced SCF mesh contention; sweep both.
             run.cmd(h, f"stream_socket{s}_local.log",
-                    bash('command -v numactl >/dev/null && command -v "$3" >/dev/null || exit 77; '
-                         'OMP_NUM_THREADS="$2" OMP_PROC_BIND=spread numactl --cpunodebind="$1" --membind="$1" "$3"',
-                         str(s), str(cores_per_socket), run.site["stream_bin"]),
+                    bash('''
+command -v numactl >/dev/null && command -v "$3" >/dev/null || exit 77
+sock=$1; full_t=$2; sbin=$3
+best_out=""
+best_triad=0
+candidates=("$full_t")
+if (( full_t >= 64 )); then
+    candidates+=("$((full_t / 2))")
+fi
+for nt in "${candidates[@]}"; do
+    out=$(OMP_NUM_THREADS="$nt" OMP_PROC_BIND=spread numactl --cpunodebind="$sock" --membind="$sock" "$sbin")
+    tr=$(printf '%s\n' "$out" | awk '/^[[:space:]]*Triad:/ {print int($2); exit}')
+    if [[ -z "$best_out" ]] || (( ${tr:-0} > best_triad )); then
+        best_triad=${tr:-0}
+        best_out="$out"
+    fi
+done
+printf '%s\n' "$best_out"
+''', str(s), str(cores_per_socket), run.site["stream_bin"]),
                     lambda t, sock=s: parse_stream(t, "local_triad_gbs", False, f"CPU{sock}"),
                     900, optional=True, allow_skip=True)
             if sockets > 1:
@@ -482,14 +510,21 @@ done
     for line in pcie_raw.splitlines():
         parts = [p.strip() for p in line.split("|")]
         if len(parts) >= 3:
-            run.metric("10_storage", h, parts[0], "pcie_link", f"{parts[1]} {parts[2]}",
-                       note=parts[3] if len(parts) > 3 else "")
+            model_note = parts[3] if len(parts) > 3 else ""
+            run.metric("10_storage", h, parts[0], "pcie_link", f"{parts[1]} {parts[2]}", note=model_note)
+            gts_m = re.search(r"([\d.]+)\s*GT/s", parts[1], re.I)
+            lane_m = re.search(r"x(\d+)", parts[2], re.I)
+            if gts_m:
+                run.metric("10_storage", h, parts[0], "pcie_gts", float(gts_m[1]), "GT/s", note=model_note)
+            if lane_m:
+                run.metric("10_storage", h, parts[0], "pcie_lanes", int(lane_m[1]))
 
     def smart(t, dev_name):
         fields = json.loads(t)
         issues = {k: int(str(fields[k]), 0) for k in ("critical_warning", "media_errors")}
-        run.metric("10_storage", h, dev_name, "smart_anomaly", 1 if any(issues.values()) else 0,
+        run.metric("10_storage", h, dev_name, "smart_anomaly", 1 if issues["critical_warning"] else 0,
                    note=f"pct_used={fields.get('percent_used','?')} unsafe_sd={fields.get('unsafe_shutdowns','?')} poh={fields.get('power_on_hours','?')}")
+        run.metric("10_storage", h, dev_name, "media_errors", issues["media_errors"])
         return ck.verdict(not any(issues.values()), str(issues))
     for dev in controllers:
         run.cmd(h, dev+"_smart.json", ["nvme", "smart-log", "/dev/"+dev, "-o", "json"],
@@ -576,8 +611,9 @@ def network(run):
                     args = ["iperf3", *(["-6"] if is_v6 else []), "-B", ips[idx], "-J", "-p", port]
                     args += ["-s", "-1"] if server else ["-c", ips[peer], "-t", "30", "-P", "8"]
                 else:
+                    msg_sz = int(rail.get("msg_size", run.site["rdma_msg_size"]))
                     args = ["ib_write_bw", "-d", rail["device"], "-i", str(rail.get("port", 1)),
-                            "-p", port, "-D", "30", "-q", "16", "-s", "65536", "--report_gbits", "-F"]
+                            "-p", port, "-D", "30", "-q", "16", "-s", str(msg_sz), "--report_gbits", "-F"]
                     if "use_cuda" in rail:
                         args.extend([f"--use_cuda={rail['use_cuda']}"])
                         if rail.get("use_cuda_dmabuf"):
@@ -588,14 +624,16 @@ def network(run):
                         args.append(ips[peer])
                 if not server:
                     time.sleep(3)
-                def score(t):
+                def score(t, msg_sz=int(rail.get("msg_size", run.site["rdma_msg_size"]))):
                     if kind == "tcp":
                         doc = json.loads(t)
                         if "error" in doc:
                             return "ERROR", doc["error"]
                         value = doc["end"]["sum_received"]["bits_per_second"]/1e9
                     else:
-                        row = re.search(r"(?m)^\s*65536\s+\d+\s+[\d.]+\s+([\d.]+)", t)
+                        row = re.search(rf"(?m)^\s*{msg_sz}\s+\d+\s+[\d.]+\s+([\d.]+)", t)
+                        if not row:
+                            row = re.search(r"(?m)^\s*\d+\s+\d+\s+[\d.]+\s+([\d.]+)", t)
                         value = ck.number(row[1], True)
                     run.metric("08_external_network", h, f"{kind}_{i}_{'rx' if server else 'tx'}",
                                "throughput_gbps", round(value, 2), "Gb/s")
@@ -631,6 +669,75 @@ def network(run):
                 run.cmd(h, f"rdma_{i}_lat_{'server' if server else 'client'}.log", args, score_lat,
                         60, optional=True, allow_skip=True)
             run.parallel(f"rdma 网络 {i} 8B 延迟", lat_pair)
+    # Multi-rail concurrent GPUDirect RDMA stress (exposes PCIe Gen6 / C2C / GPU-NIC affinity contention)
+    rdma_rails = [(idx, r) for idx, r in enumerate(run.site["network"]) if r["kind"] == "rdma"]
+    if len(rdma_rails) >= 2 and run.trays >= 2:
+        from gb300.modules import bash
+        def concurrent_rdma(h):
+            idx = run.hosts.index(h)
+            peer = idx ^ 1
+            if peer >= len(run.hosts) or run.hosts[peer] not in run.online:
+                return
+            server = idx % 2 == 0
+            if not server:
+                time.sleep(3)
+            cmds = []
+            for r_idx, rail in rdma_rails:
+                msg_sz = int(rail.get("msg_size", run.site["rdma_msg_size"]))
+                p = 18715 + r_idx
+                c = [
+                    "ib_write_bw", "-d", rail["device"], "-i", str(rail.get("port", 1)),
+                    "-p", str(p), "-D", "25", "-q", "16", "-s", str(msg_sz), "--report_gbits", "-F",
+                ]
+                if "use_cuda" in rail:
+                    c.append(f"--use_cuda={rail['use_cuda']}")
+                    if rail.get("use_cuda_dmabuf"):
+                        c.append("--use_cuda_dmabuf")
+                if "gid_index" in rail:
+                    c.extend(["-x", str(rail["gid_index"])])
+                if not server:
+                    c.append(str(ipaddress.ip_address(rail["addresses"][peer])))
+                cmds.append(" ".join(c))
+            script = "command -v ib_write_bw >/dev/null 2>&1 || exit 77\npids=()\noutdir=$(mktemp -d)\ntrap 'rm -rf \"$outdir\"' EXIT\n"
+            for k, cl in enumerate(cmds):
+                script += f'{cl} > "$outdir/r{k}.log" 2>&1 &\npids+=("$!")\n'
+            script += 'rc=0\nfor p in "${pids[@]}"; do wait "$p" || rc=$?; done\n'
+            script += 'for f in "$outdir"/r*.log; do echo "=== $(basename "$f") ==="; cat "$f"; done\nexit "$rc"\n'
+            def score_conc(t):
+                bws = [ck.number(m[1], True) for m in re.finditer(r"(?m)^\s*\d+\s+\d+\s+[\d.]+\s+([\d.]+)", t)]
+                if len(bws) < len(rdma_rails):
+                    return "INCOMPLETE", f"多轨并发仅取得 {len(bws)}/{len(rdma_rails)} 轨结果"
+                tot = round(sum(bws), 2)
+                run.metric("08_external_network", h, f"all_{len(rdma_rails)}_rdma_{'rx' if server else 'tx'}",
+                           "concurrent_rdma_total_gbps", tot, "Gb/s",
+                           note=f"per_rail={[round(x, 1) for x in bws]}")
+                return "PASS", f"{len(rdma_rails)} 轨并发合计 {tot:.2f} Gb/s"
+            run.cmd(h, f"rdma_all_rails_concurrent_{'server' if server else 'client'}.log",
+                    bash(script), score_conc, 120, optional=True, allow_skip=True)
+        run.parallel(f"全部 {len(rdma_rails)} 条 RDMA 轨同向并发压测", concurrent_rdma)
+
+    # Optional 72-GPU Scale-Out NCCL over external CX-8 RDMA fabric (disabling NVLink P2P/SHM/NVLS)
+    if run.site.get("scaleout_nccl") and run.trays >= 2:
+        from gb300.modules import mpi
+        so_args = mpi(run, "microbenchmarks/nccl_tests.sh",
+                      ["--op", "allreduce", "--test-params", "-b 8M -e 2G -f 2 -g 1 -c 1"],
+                      run.total_gpus, with_gpu_affinity=False)
+        so_args[1:1] = [
+            "-x", "NCCL_P2P_DISABLE=1", "-x", "NCCL_SHM_DISABLE=1",
+            "-x", "NCCL_NVLS_ENABLE=0", "-x", "NCCL_IB_DISABLE=0",
+        ]
+        def score_so(t):
+            rows = ck.nccl_table(t)
+            if not rows or any(r["oop_wrong"] != 0 for r in rows):
+                return "FAIL", "跨机 CX-8 RDMA NCCL 校验失败"
+            peak = max(r["oop_busbw"] for r in rows)
+            run.metric("08_external_network", HEAD, "rack_cx8_nccl",
+                       "scaleout_rdma_nccl_allreduce_gbs", round(peak, 2), "GB/s")
+            return "PASS", f"跨机 CX-8 RDMA AllReduce #wrong=0，峰值 {peak:.1f} GB/s"
+        run.cmd(HEAD, f"net_scaleout_nccl_{run.total_gpus}_allreduce.log", so_args,
+                score_so, 1800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
+                optional=True, allow_skip=True)
+
     def check_ib_delta(h):
         from gb300.modules import stored
         post_raw = _ib_port_counters(run, h, "post")

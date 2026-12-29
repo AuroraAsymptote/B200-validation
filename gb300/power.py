@@ -91,6 +91,131 @@ wait "$pid"
 exit 1
 '''
 
+# Companion host CPU + LPDDR5X + read-only NVMe stress during 04_burnin_12h so the
+# shared cold-plate loop, VRMs, and Power Shelves experience realistic whole-rack load.
+HOST_BURN = r'''
+set -u
+budget=$1; cpu_workers=$2; fio_base=$3
+pids=()
+cleanup() {
+    for p in "${pids[@]:-}"; do kill -TERM "$p" 2>/dev/null || true; done
+    for p in "${pids[@]:-}"; do wait "$p" 2>/dev/null || true; done
+    [[ -n "${fiodir:-}" && -d "${fiodir:-}" ]] && rm -rf -- "$fiodir" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+if command -v stress-ng >/dev/null 2>&1; then
+    stress-ng --cpu "$cpu_workers" --cpu-method matrixprod \
+        --vm 2 --vm-bytes 50% --vm-keep --verify --metrics-brief --stdout \
+        --timeout "${budget}s" < /dev/null &
+    pids+=("$!")
+else
+    echo "SKIP_STRESS_NG"
+fi
+
+fiodir=""
+if [[ -n "$fio_base" && -d "$fio_base" && "$fio_base" = /* ]] && command -v fio >/dev/null 2>&1; then
+    avail=$(df -PB1 -- "$fio_base" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+    if [[ "${avail:-0}" -ge 4294967296 ]]; then
+        fiodir=$(mktemp -d -- "$fio_base/gb300_burn_ro.XXXXXXXX" 2>/dev/null || echo "")
+        if [[ -n "$fiodir" ]]; then
+            fio --name=burn_ro --filename="$fiodir/ro_probe" --ioengine=libaio --direct=1 \
+                --size=2G --rw=randread --bs=64k --iodepth=16 --time_based --runtime="$budget" \
+                --output-format=terse < /dev/null >/dev/null 2>&1 &
+            pids+=("$!")
+            echo "FIO_RO_ACTIVE=$fio_base"
+        fi
+    fi
+fi
+
+if (( ${#pids[@]} == 0 )); then
+    exit 0
+fi
+
+end=$((SECONDS + budget + 30))
+while (( SECONDS < end )); do
+    alive=0
+    for p in "${pids[@]}"; do
+        kill -0 "$p" 2>/dev/null && alive=1
+    done
+    (( alive == 0 )) && break
+    read -r -t 2 _line && break
+done
+rc=0
+for p in "${pids[@]}"; do
+    kill -TERM "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || rc=$?
+done
+exit "$rc"
+'''
+
+
+class HostBurnCompanion:
+    """Manage background host CPU/RAM/NVMe companion load across trays during burn-in."""
+    def __init__(self, run):
+        self.run = run
+        self.procs = {}
+        self.enabled = (not run.module.startswith("03")) and bool(run.site.get("burnin_combined_host"))
+
+    def _fio_path(self):
+        if not self.run.site.get("burnin_combined_storage"):
+            return ""
+        dirs = list(self.run.site.get("fio_dirs") or [])
+        if dirs:
+            return dirs[0].get("path", "")
+        return self.run.site.get("fio_dir", "")
+
+    def start(self, h):
+        path = self.run.folder(h) / "burnin_host_companion.log"
+        cpu_workers = max(1, (self.run.site["cpu_cores"] * 3) // 4)
+        fio_path = self._fio_path()
+        cmd = ["env", "LC_ALL=C", "timeout", "-k", "15", str(self.run.seconds + 90),
+               "bash", "-c", HOST_BURN, "host_burn", str(self.run.seconds), str(cpu_workers), fio_path]
+        args = cmd if self.run.site.get("local_mode") else self.run.ssh(h, cmd)
+        with path.open("wb") as out, path.with_suffix(".stderr").open("wb") as err:
+            p = sp.Popen(args, env=self.run.env, stdin=sp.PIPE, stdout=out, stderr=err,
+                         start_new_session=True)
+        self.procs[h] = p
+
+    def stop(self, h):
+        p = self.procs.get(h)
+        if p is None:
+            return
+        try:
+            p.stdin.write(b"stop\n")
+            p.stdin.flush()
+        except OSError:
+            pass
+        p.stdin.close()
+        try:
+            p.wait(timeout=20)
+        except sp.TimeoutExpired:
+            self.run.terminate(p)
+        path = self.run.folder(h) / "burnin_host_companion.log"
+        txt = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        if "SKIP_STRESS_NG" in txt and "FIO_RO_ACTIVE" not in txt:
+            res = ("SKIP", "未安装 stress-ng，仅执行 GPU/NVLink 烤机")
+        elif re.search(r"failed:\s*[1-9]|metrics untrustworthy:\s*[1-9]|\bFAIL\b|unsuccessful run", txt, re.I):
+            res = ("FAIL", "烤机伴随 CPU/内存校验发现错误")
+        else:
+            fio_note = " + NVMe只读伴随负载" if "FIO_RO_ACTIVE" in txt else ""
+            res = ("PASS", f"CPU(75%核)+内存(50%容量)伴随校验无误{fio_note}")
+        self.run.add(h, "burnin_host_companion.log", res, rc=p.returncode,
+                     evidence="burnin_host_companion.log", optional=True)
+
+    def __enter__(self):
+        if self.enabled:
+            self.run.parallel("启动整柜伴随负载(CPU+内存+NVMe只读)", self.start)
+        return self
+
+    def __exit__(self, *_):
+        if not self.procs:
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1, len(self.procs))) as pool:
+            list(pool.map(self.stop, self.procs))
+
 
 class Watch:
     def __init__(self, run, label, budget):
@@ -256,17 +381,18 @@ def stress(run, is_power):
         for worker in workers:
             worker.start()
         try:
-            if run.trays > 1:
-                tag = "power_mndiag_peak" if is_power else "burnin_mndiag_mnubergemm"
-                mndiag(run, "mnubergemm", tag, f"mnubergemm.time_to_run={run.seconds}", run.seconds)
-            else:
-                # Single-tray fallback: run DCGM targeted_power with requested duration
-                run.parallel("单托盘持续满载", lambda h: run.cmd(
-                    h, "single_tray_burnin.json",
-                    ["dcgmi", "diag", "-r", "targeted_power",
-                     "-p", f"targeted_power.test_duration={run.seconds}", "-j"],
-                    lambda t: ck.dcgm(t, "targeted_power", gpus_per_tray=g_cnt),
-                    run.seconds + 600, allow_skip=True))
+            with HostBurnCompanion(run):
+                if run.trays > 1:
+                    tag = "power_mndiag_peak" if is_power else "burnin_mndiag_mnubergemm"
+                    mndiag(run, "mnubergemm", tag, f"mnubergemm.time_to_run={run.seconds}", run.seconds)
+                else:
+                    # Single-tray fallback: run DCGM targeted_power with requested duration
+                    run.parallel("单托盘持续满载", lambda h: run.cmd(
+                        h, "single_tray_burnin.json",
+                        ["dcgmi", "diag", "-r", "targeted_power",
+                         "-p", f"targeted_power.test_duration={run.seconds}", "-j"],
+                        lambda t: ck.dcgm(t, "targeted_power", gpus_per_tray=g_cnt),
+                        run.seconds + 600, allow_skip=True))
         finally:
             stop.set()
             for worker in workers:

@@ -23,6 +23,9 @@ from gb300 import modules
 from gb300 import power
 from gb300 import extras
 from gb300 import preflight
+from gb300 import excel_report
+from gb300 import report_gen
+from gb300 import specs
 
 HOSTS = [f"192.0.2.{i}" for i in range(1, 19)]
 
@@ -305,6 +308,8 @@ class Rack(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.env = patch.dict(os.environ, LOG_BASE=tmp.name, REPORT_DIR=str(self.root/"reports"),
+                              SESSION_ID="20261229_120000",
+                              SESSION_DIR=str(self.root/"reports"/"session_20261229_120000"),
                               SSH_USER="root", HPC_BENCH_DIR="/opt/hpc", DCGM_LOG_DIR=tmp.name,
                               NVDEBUG_BIN="nvdebug", POWER_SHELF_IP="", REDFISH_USER="", REDFISH_PASS="")
         self.env.start()
@@ -376,7 +381,8 @@ class Rack(unittest.TestCase):
     def test_successful_rack_and_archives(self):
         run = self.make()
         self.assertEqual(self.execute(run),0,[r for r in run.records if not r["optional"] and r["status"]!="PASS"][:2])
-        with tarfile.open(next((run.report/"02_comm_nvlink").glob("*.tar.gz"))) as tf:
+        self.assertTrue(run.name.startswith("02_nvlink_collective_"))
+        with tarfile.open(run.module_report / "raw_logs_archive.tar.gz") as tf:
             self.assertEqual(len([p for p in tf.getnames() if p.endswith(".tar.gz")]),18)
             summary = json.load(tf.extractfile(f"{run.name}/summary.json"))
             self.assertEqual(set(summary["trays"].values()), {"PASS"})
@@ -387,6 +393,45 @@ class Rack(unittest.TestCase):
         self.assertEqual(len([c for h,c in self.calls if "reduce_scatter" in c]),19)
         self.assertTrue(any("mnnvbandwidth.targetNumPairs=-1" in c for h,c in self.calls))
         self.assertEqual(len([c for h,c in self.calls if "nvloom" in c]),5)
+        # Verify auto-filled Excel checklist & programmatic report were generated in session_dir
+        xlsx_files = list(run.session_dir.glob("GB300_NVL72_验收记录表_*.xlsx"))
+        md_files = list(run.session_dir.glob("GB300_NVL72_验收总结报告_*.md"))
+        txt_files = list(run.session_dir.glob("GB300_NVL72_验收总结报告_*.txt"))
+        self.assertEqual(len(xlsx_files), 1)
+        self.assertEqual(len(md_files), 1)
+        self.assertEqual(len(txt_files), 1)
+        md_content = md_files[0].read_text(encoding="utf-8")
+        self.assertIn("重点关注与优先处置事项", md_content)
+        self.assertIn("GB300 理论峰值", md_content)
+
+    def test_excel_highlight_and_report_deviations(self):
+        import zipfile, xml.etree.ElementTree as ET
+        run = self.make("01_gpu")
+        # Simulate one slow GPU (900 TFLOP/s BF16 vs 1650 TFLOP/s peers -> < 1250 & < 0.95x median)
+        for idx, h in enumerate(HOSTS[:2]):
+            for g in range(4):
+                val = 900.0 if (idx == 0 and g == 0) else 1650.0
+                run.metric("06_gpu_compute", h, f"GPU{g}", "bf16_median_tflops", val, "TFLOP/s")
+                run.metric("06_gpu_compute", h, f"GPU{g}", "hbm_stream_triad_tbs", 7.35, "TB/s")
+        run.add(HOSTS[0], "gpu_diag_r4.json", ("FAIL", "GPU0 memtest failed"))
+        run.online = HOSTS
+        run.archive()
+        hl_file = run.session_dir / "excel_highlights.json"
+        self.assertTrue(hl_file.is_file())
+        hls = json.loads(hl_file.read_text(encoding="utf-8"))
+        self.assertTrue(any(x["sheet"] == "GPU算力" and x["cell"] == "C9" and x["level"] == "alert" for x in hls))
+        xlsx_p = next(run.session_dir.glob("GB300_NVL72_验收记录表_*.xlsx"))
+        with zipfile.ZipFile(xlsx_p) as zf:
+            wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
+            self.assertIn('fullCalcOnLoad="1"', wb_xml)
+            s8_xml = zf.read("xl/worksheets/sheet8.xml").decode("utf-8")
+            self.assertIn("<v>900.0</v>", s8_xml)
+            # Formula in H9 (=IF(ISNUMBER(C9)...) must remain intact!
+            self.assertIn("IF(ISNUMBER(C9)", s8_xml)
+        md_p = next(run.session_dir.glob("GB300_NVL72_验收总结报告_*.md"))
+        md_txt = md_p.read_text(encoding="utf-8")
+        self.assertIn("GPU0 memtest failed", md_txt)
+        self.assertIn("GPU算力!C9", md_txt)
 
     def test_offline_and_busy_no_stress(self):
         for issue in ("offline", "busy"):
@@ -559,7 +604,8 @@ class Rack(unittest.TestCase):
                 (obj.run.folder(h)/obj.label).write_text("".join(
                     f"GPU {g} 50 60 1350 95 1450 0\n" for g in range(4)))
             return True
-        with patch.object(power.Watch,"__enter__",watch):
+        with patch.object(power.Watch,"__enter__",watch), \
+             patch.object(power.HostBurnCompanion,"__enter__",lambda obj: obj):
             for mod in ("03_power","04_burnin_12h"):
                 run = self.make(mod,1)
                 self.assertEqual(self.execute(run),1)

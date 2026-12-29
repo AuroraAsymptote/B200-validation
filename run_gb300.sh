@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NVIDIA GB300 NVL72 整柜验收测试总入口（支持终端交互式菜单与命令行直跑）
+# NVIDIA GB300 NVL72 整柜验收测试总入口（支持终端交互式菜单、环境预检、自动填表出报告与结果一键打包）
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,16 +19,16 @@ declare -A MODULE_SCRIPT=(
 )
 
 declare -A MODULE_TITLE=(
-  ["00"]="环境、硬件清点、固件一致性与 Fabric/IMEX 基线"
-  ["01"]="GPU 体检(DCGM L1/L4)、极限算力(fp64emu2/BF16/FP8/FP4)、HBM/C2C、HPL-MxP"
-  ["02"]="NVLink 全互联(4卡P2P / 72卡mnnvbandwidth / NCCL / NVSHMEM / NVLoom)"
-  ["03"]="峰值功耗、散热与外部 PDU/CDU 遥测 (默认 600s)"
-  ["04"]="整柜长稳综合烤机 + 差分核查 + 烤机后恢复复验 (默认 43200s=12h)"
-  ["05"]="Grace CPU 分路单核 FP64 FMA 与全核压力测试"
-  ["06"]="LPDDR5X 主存本地/跨路 STREAM Triad 与 65% VM 校验"
-  ["07"]="NVMe 容量、PCIe Gen5x4、SMART 与文件级 fio 读写"
-  ["08"]="外部网络 CX-8 GPUDirect RDMA 吞吐/8B延迟与 BF3 TCP 双向压测"
-  ["09"]="授权整柜重启后恢复核查 (boot_id / 72卡UUID / Fabric / IMEX)"
+  ["00"]="环境清点与固件基线 (00_env_inventory)"
+  ["01"]="GPU体检、极限算力(16384^3)、HBM/C2C与HPL-MxP (01_gpu_compute_hbm)"
+  ["02"]="NVLink全互联、NCCL(NVLS)、NVSHMEM与NVLoom (02_nvlink_collective)"
+  ["03"]="整柜峰值功耗与液冷散热遥测 (03_peak_power_thermal, 默认600s)"
+  ["04"]="整柜长稳综合压测(GPU+CPU+内存+NVMe)与恢复复验 (04_burnin_stability)"
+  ["05"]="Grace CPU 分路单核FP64 FMA与全核压测 (05_cpu_compute)"
+  ["06"]="LPDDR5X 主存本地/跨路STREAM与65%容量校验 (06_memory_bandwidth)"
+  ["07"]="NVMe Gen5x4 SMART健康与fio读写性能 (07_nvme_storage)"
+  ["08"]="CX-8(800G)单轨/多轨并发GPUDirect RDMA与BF3外部网络 (08_external_network_rdma)"
+  ["09"]="授权整柜重启后恢复核查 (09_reboot_recovery)"
 )
 
 ALL_PERF_ORDER=("00" "01" "02" "05" "06" "07" "08" "03")
@@ -43,10 +43,12 @@ usage() {
   ./run_gb300.sh --unit-test              运行离线回归单元测试套件
   ./run_gb300.sh --download [ARGS...]     调用离线依赖/镜像一键下载脚本 (在有网机执行)
   ./run_gb300.sh --all-perf               按推荐顺序运行全部功能与极限性能测试 (00,01,02,05,06,07,08,03)
-  ./run_gb300.sh --full [BURNIN_SECONDS]  运行全部功能与极限性能测试 + 04 长稳烤机 (默认 43200s)
+  ./run_gb300.sh --full [BURNIN_SECONDS]  运行全部功能与极限性能测试 + 04 长稳压测 (默认 43200s)
   ./run_gb300.sh --run 01,02,05           按编号运行指定的一个或多个测试模块
-  ./run_gb300.sh <编号> [秒数]            直接运行单个模块 (例如: ./run_gb300.sh 01 或 ./run_gb300.sh 04 43200)
-  ./run_gb300.sh --list                   列出全部模块编号与说明
+  ./run_gb300.sh <编号> [秒数]            直接运行单个模块 (如: ./run_gb300.sh 01 或 ./run_gb300.sh 04 43200)
+  ./run_gb300.sh --report [SESSION_DIR]   重新生成指定(或最新)会话的自动填表 .xlsx 与验收总结报告
+  ./run_gb300.sh --pack [SESSION_DIR]     将指定(或最新)会话的验收表、总结报告及全部日志打包为单一交付包
+  ./run_gb300.sh --list                   列出全部模块编号与结果目录名
 EOF
 }
 
@@ -67,16 +69,58 @@ normalize_id() {
   esac
 }
 
+latest_session_dir() {
+  if [[ -d "${SESSION_DIR}" ]] && compgen -G "${SESSION_DIR}/*/run_data.json" >/dev/null 2>&1; then
+    echo "${SESSION_DIR}"
+    return 0
+  fi
+  local latest
+  latest=$(ls -1dt "${REPORT_DIR}"/session_* 2>/dev/null | head -n1 || true)
+  if [[ -n "$latest" && -d "$latest" ]]; then
+    echo "$latest"
+    return 0
+  fi
+  return 1
+}
+
+pack_session() {
+  local target="${1:-}"
+  if [[ -z "$target" ]]; then
+    target=$(latest_session_dir) || { echo "未找到可打包的测试会话目录 (位于 ${REPORT_DIR}/session_*)" >&2; return 1; }
+  fi
+  target="$(cd "$target" && pwd)"
+  python3 -B -m gb300.report_gen "$target" >/dev/null 2>&1 || true
+
+  local base_name
+  base_name="$(basename "$target")"
+  local ts_part="${base_name#session_}"
+  local out_tar="${REPORT_DIR}/GB300_NVL72_交付结果包_${ts_part}.tar.gz"
+
+  tar -czf "$out_tar" -C "$(dirname "$target")" "$base_name"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "${REPORT_DIR}" && sha256sum "$(basename "$out_tar")" > "$(basename "$out_tar").sha256")
+  fi
+  echo "=========================================================================="
+  echo "  已生成整柜验收一键回传交付包:"
+  echo "  压缩包 : ${out_tar}"
+  [[ -f "${out_tar}.sha256" ]] && echo "  校验值 : ${out_tar}.sha256"
+  echo "  内含自动回填高亮 Excel 验收表、总结报告(.md/.txt)及各分项完整原始日志。"
+  echo "=========================================================================="
+}
+
 run_sequence() {
   local power_sec="${POWER_SECONDS:-600}"
   local burnin_sec="${BURNIN_SECONDS:-43200}"
+  local auto_pack="${AUTO_PACK:-0}"
   local mods=("$@")
-  mkdir -p "${REPORT_DIR}"
-  local batch_log="${REPORT_DIR}/batch_summary_$(date +%Y%m%d_%H%M%S).txt"
+  mkdir -p "${SESSION_DIR}"
+  local batch_log="${SESSION_DIR}/batch_execution_${SESSION_ID}.log"
   local overall_rc=0
 
   echo "==========================================================================" | tee -a "$batch_log"
-  echo "  开始执行 GB300 验收模块序列: ${mods[*]}  ($(date -Iseconds))" | tee -a "$batch_log"
+  echo "  GB300 验收会话: session_${SESSION_ID}" | tee -a "$batch_log"
+  echo "  执行模块序列  : ${mods[*]}  ($(date -Iseconds))" | tee -a "$batch_log"
+  echo "  结果存放目录  : ${SESSION_DIR}" | tee -a "$batch_log"
   echo "==========================================================================" | tee -a "$batch_log"
 
   for m in "${mods[@]}"; do
@@ -88,23 +132,23 @@ run_sequence() {
     echo ""
     echo ">>> [${m}] ${MODULE_TITLE[$m]} (${MODULE_SCRIPT[$m]} ${extra_arg[*]:-})"
     local rc=0
-    bash "$script" "${extra_arg[@]}" || rc=$?
+    SESSION_ID="${SESSION_ID}" SESSION_DIR="${SESSION_DIR}" bash "$script" "${extra_arg[@]}" || rc=$?
     if (( rc == 130 )); then
       echo "  [中断] 模块 ${m} 被用户中断 (RC=130)，停止后续队列。" | tee -a "$batch_log"
       return 130
     elif (( rc == 0 )); then
       printf "  [PASS] 模块 %-2s | RC=0   | %s\n" "$m" "${MODULE_TITLE[$m]}" | tee -a "$batch_log"
     else
-      # 单项存在 SKIP/未通过时不阻断后续模块继续采集
-      printf "  [WARN] 模块 %-2s | RC=%-3d | 详见该模块初筛报告 (.txt) 及 [SKIP 汇总]\n" "$m" "$rc" | tee -a "$batch_log"
+      printf "  [WARN] 模块 %-2s | RC=%-3d | 详见该项 summary_report.txt 及会话总结报告\n" "$m" "$rc" | tee -a "$batch_log"
       overall_rc=1
     fi
   done
 
-  echo "--------------------------------------------------------------------------" | tee -a "$batch_log"
-  echo "  批次执行完成，汇总日志: ${batch_log}" | tee -a "$batch_log"
-  echo "  分类报告目录: ${REPORT_DIR}/<模块名>/" | tee -a "$batch_log"
-  echo "==========================================================================" | tee -a "$batch_log"
+  echo ""
+  python3 -B -m gb300.report_gen "${SESSION_DIR}" || true
+  if (( auto_pack == 1 )); then
+    pack_session "${SESSION_DIR}" || true
+  fi
   return "$overall_rc"
 }
 
@@ -126,8 +170,7 @@ print_banner() {
   托盘清单   : ${hosts_status}
   站点参数   : ${site_status}
   离线包目录 : ${OFFLINE_BUNDLE_DIR}
-  原始日志   : ${LOG_BASE}/<模块>/
-  分类报告   : ${REPORT_DIR}/<模块>/
+  本次会话目录: ${SESSION_DIR}
 --------------------------------------------------------------------------
   [环境检测与准备]
     c) 环境与离线依赖齐套性检测 (主控 / 18托盘SSH / 软件版本 / 离线包核验)
@@ -135,9 +178,9 @@ print_banner() {
     u) 运行离线回归单元测试 (不接触硬件)
     d) 下载离线软件/镜像/源码包 (仅在联网准备机执行)
 
-  [一键组合测试]
+  [一键组合测试] (完成后自动回填高亮 Excel 验收表、生成总结报告并打包)
     a) 运行全部功能与极限性能测试 (00 -> 01 -> 02 -> 05 -> 06 -> 07 -> 08 -> 03)
-    f) 运行全流程整柜验收 (全部功能与极限性能 + 04 长稳综合烤机)
+    f) 运行全流程整柜验收 (全部功能与极限性能 + 04 整柜综合长稳压测)
 
   [单项或多项自选] (可直接输入编号，多项用空格或逗号分隔，如: 01 02 05)
     00) ${MODULE_TITLE["00"]}
@@ -151,6 +194,9 @@ print_banner() {
     08) ${MODULE_TITLE["08"]}
     09) ${MODULE_TITLE["09"]}
 
+  [报告与结果导出]
+    r) 重新生成/查看当前(或最新)会话的验收总结报告与自动回填 Excel 表
+    p) 一键打包当前(或最新)会话全部结果供导出回传 (.tar.gz + .sha256)
     q) 退出
 --------------------------------------------------------------------------
 EOF
@@ -159,7 +205,7 @@ EOF
 interactive_loop() {
   while true; do
     print_banner
-    read -r -p "请选择操作 [c/b/u/d/a/f/00-09/q]: " choice || exit 0
+    read -r -p "请选择操作 [c/b/u/d/a/f/00-09/r/p/q]: " choice || exit 0
     choice="${choice#"${choice%%[![:space:]]*}"}"
     choice="${choice%"${choice##*[![:space:]]}"}"
     [[ -z "$choice" ]] && continue
@@ -186,12 +232,23 @@ interactive_loop() {
           bash "${REPO_ROOT}/scripts/download_offline_deps.sh" ${dl_args:---all} || true
         fi
         ;;
+      r|report)
+        sdir=$(latest_session_dir 2>/dev/null || echo "")
+        if [[ -n "$sdir" ]]; then
+          python3 -B -m gb300.report_gen "$sdir" || true
+        else
+          echo "当前尚无已完成的测试会话记录。"
+        fi
+        ;;
+      p|pack)
+        pack_session "" || true
+        ;;
       a|all)
-        run_sequence "${ALL_PERF_ORDER[@]}" || true
+        AUTO_PACK=1 run_sequence "${ALL_PERF_ORDER[@]}" || true
         ;;
       f|full)
-        read -r -p "请输入 04 烤机时长秒数 [默认 43200=12h, 24h 填 86400]: " b_sec || exit 0
-        BURNIN_SECONDS="${b_sec:-43200}" run_sequence "${ALL_PERF_ORDER[@]}" "04" || true
+        read -r -p "请输入 04 整柜综合长稳压测时长秒数 [默认 43200=12h, 24h 填 86400]: " b_sec || exit 0
+        AUTO_PACK=1 BURNIN_SECONDS="${b_sec:-43200}" run_sequence "${ALL_PERF_ORDER[@]}" "04" || true
         ;;
       *)
         local_mods=()
@@ -213,7 +270,7 @@ interactive_loop() {
               read -r -p "请输入 03 峰值功耗持续秒数 [默认 600]: " in_p || exit 0
               p_sec="${in_p:-600}"
             elif [[ "$m" == "04" ]]; then
-              read -r -p "请输入 04 长稳烤机持续秒数 [默认 43200=12h]: " in_b || exit 0
+              read -r -p "请输入 04 长稳压测持续秒数 [默认 43200=12h]: " in_b || exit 0
               b_sec="${in_b:-43200}"
             fi
           done
@@ -264,12 +321,21 @@ case "$1" in
     shift
     exec bash "${REPO_ROOT}/scripts/download_offline_deps.sh" "$@"
     ;;
+  --report|report)
+    shift
+    exec python3 -B -m gb300.report_gen "$@"
+    ;;
+  --pack|pack)
+    shift
+    pack_session "${1:-}"
+    exit $?
+    ;;
   --all-perf|all-perf)
-    run_sequence "${ALL_PERF_ORDER[@]}"
+    AUTO_PACK=1 run_sequence "${ALL_PERF_ORDER[@]}"
     exit $?
     ;;
   --full|full)
-    BURNIN_SECONDS="${2:-43200}" run_sequence "${ALL_PERF_ORDER[@]}" "04"
+    AUTO_PACK=1 BURNIN_SECONDS="${2:-43200}" run_sequence "${ALL_PERF_ORDER[@]}" "04"
     exit $?
     ;;
   --run)
@@ -284,9 +350,13 @@ case "$1" in
     exit $?
     ;;
   *)
-    # Support `./run_gb300.sh 04 43200` or `./run_gb300.sh 01 02 05`
     if mid=$(normalize_id "$1") && (( $# == 2 )) && [[ "$mid" =~ ^(03|04)$ && "$2" =~ ^[0-9]+$ ]]; then
-      exec bash "${REPO_ROOT}/scripts/${MODULE_SCRIPT[$mid]}" "$2"
+      if [[ "$mid" == "03" ]]; then
+        POWER_SECONDS="$2" run_sequence "$mid"
+      else
+        BURNIN_SECONDS="$2" run_sequence "$mid"
+      fi
+      exit $?
     fi
     mods=()
     for tok in ${*//,/ }; do
