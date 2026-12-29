@@ -151,6 +151,8 @@ def load_site(path):
         raise ValueError("rack_probe 必须是绝对路径")
     if site["hpl_type"] not in ("FP16", "FP8", "FP4"):
         raise ValueError("检查 hpl_type")
+    if site["gemm_mnk"] < 16384 or site["gemm_rounds"] < 3:
+        raise ValueError("稠密 GEMM 至少 16384³、三轮")
     if site["gpu_min_w"] > site["gpu_limit_w"]:
         raise ValueError("gpu_min_w 超出功率上限")
     parse_size_bytes(site["nccl_max_size"])
@@ -273,9 +275,10 @@ class Run:
         self.cancel = threading.Event()
         self.env = {k: v for k, v in os.environ.items() if k not in ("REDFISH_USER", "REDFISH_PASS")}
         self.env["LC_ALL"] = "C"
+        self.env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         self.env["OMPI_ALLOW_RUN_AS_ROOT"] = "1"
         self.env["OMPI_ALLOW_RUN_AS_ROOT_CONFIRM"] = "1"
-        self.env["DCGM_MPIRUN_ALLOW_RUN_AS_ROOT"] = "1"
+        self.baseline = {}
 
     @property
     def trays(self):
@@ -298,7 +301,9 @@ class Run:
 
     def prepare(self):
         from gb300.excel_report import collect_session_runs
-        for prior in collect_session_runs(self.session_dir).values():
+        existing = collect_session_runs(self.session_dir)
+        self.baseline = existing.get("00_env", {})
+        for prior in existing.values():
             if (prior.get("scope") != "rack"
                     or list(prior["trays"]) != self.hosts
                     or prior["site"].get("rack_id") != self.site.get("rack_id")):
@@ -349,7 +354,7 @@ class Run:
         if supervised:
             args = ["bash", "-c", OWNED_JOB, "gb300-job", *args]
         if host != HEAD:
-            args = self.ssh(host, ["env", "LC_ALL=C", "timeout", "-k", "15", str(limit), *args])
+            args = self.ssh(host, ["env", "LC_ALL=C", "CUDA_DEVICE_ORDER=PCI_BUS_ID", "timeout", "-k", "15", str(limit), *args])
         started = time.monotonic()
         reason = ""
         with path.open("wb") as out, err.open("wb") as errors:
@@ -444,7 +449,7 @@ class Run:
                        session_id=self.session_id, started=self.started, finished=stamp(), status=status,
                        requested_seconds=self.seconds, trays=by_host, head=self.status(HEAD),
                        counts=dict(counts), optional_counts=dict(opt_counts),
-                       site=self.site, snapshot=self.snapshot, scope="rack",
+                       site=self.site, snapshot=self.snapshot, scope="rack", baseline_run=self.baseline.get("run"),
                        metrics=self.metrics, results=self.records)
         (self.root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                                                 encoding="utf-8")

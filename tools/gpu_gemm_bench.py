@@ -23,6 +23,23 @@ def rack_burn(torch, duration, n):
     rank, world = dist.get_rank(), dist.get_world_size()
     if world != 72 or torch.cuda.device_count() != 4:
         raise RuntimeError("Expected 18 trays with four GPUs each")
+    exercise(torch, dist, gpu, duration, n)
+    dist.destroy_process_group()
+
+
+def exercise(torch, dist, gpu, duration, n):
+    rank, world = dist.get_rank(), dist.get_world_size()
+    uid = str(torch.cuda.get_device_properties(gpu).uuid).removeprefix("GPU-")
+    os.write(1, f"RACK_GPU {rank} GPU-{uid}\n".encode())
+    if duration == 0:
+        probe = torch.tensor([rank + 1], device="cuda")
+        dist.all_reduce(probe)
+        if probe.item() != world * (world + 1) // 2:
+            raise RuntimeError("72-rank AllReduce mismatch")
+        dist.barrier()
+        if gpu == 0:
+            print("PROBE_OK", flush=True)
+        return
     a = torch.randn((n, n), dtype=torch.bfloat16, device="cuda")
     b = torch.randn_like(a)
     x, y = a.to(torch.float8_e4m3fn), b.to(torch.float8_e4m3fn).T
@@ -31,6 +48,13 @@ def rack_burn(torch, duration, n):
     pattern = torch.arange(2**24, dtype=torch.float32, device="cuda").remainder_(127)
     expected = pattern * world + world * (world + 1) // 2
     data = torch.empty_like(pattern)
+    # Small independent references from actual inputs, including FP8 quantization.
+    def reference(left, right):
+        lhs = left[::1024].float().cpu().double()
+        rhs = right[:, ::1024].float().cpu().double()
+        return (lhs @ rhs).float().cuda()
+
+    refs = (reference(x, y), reference(a, b))
     dist.barrier()
     torch.cuda.synchronize()
     start = time.monotonic()
@@ -47,15 +71,19 @@ def rack_burn(torch, duration, n):
         dist.all_reduce(data)
         valid = (data[1:] == expected[1:] + (rounds % 2) * world).all()
         valid &= torch.isfinite(out[::64, ::64]).all() & torch.isfinite(bf[::64, ::64]).all()
+        done = data[0].item() == world
+        if rounds == 1 or rounds % 256 == 0 or done:
+            for result, ref in zip((out, bf), refs):
+                delta = (result[::1024, ::1024].float() - ref).abs()
+                valid &= (delta <= 0.012 * (math.sqrt(n) + ref.abs())).all()
         if not valid.item():
             raise RuntimeError(f"rank {rank} GEMM/AllReduce validation failed at step {rounds}")
-        if data[0].item() == world:
+        if done:
             break
     elapsed = time.monotonic() - start
     dist.barrier()
     if gpu == 0:
         print(f"RACK_BURN node={rank // 4} ranks={world} rounds={rounds} seconds={elapsed:.3f} wrong=0", flush=True)
-    dist.destroy_process_group()
 
 
 def main():
@@ -69,6 +97,7 @@ def main():
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--preheat-seconds", type=float, default=1.5)
+    parser.add_argument("--check-ranks", action="store_true")
     parser.add_argument("--burn-seconds", type=float, default=0.0,
                         help="Run continuous multi-GPU FP8+BF16+HBM+NVLink thermal/power burn-in")
     args = parser.parse_args()
@@ -83,7 +112,7 @@ def main():
         print("CUDA device not available", file=sys.stderr)
         return 77
 
-    if args.burn_seconds > 0:
+    if args.check_ranks or args.burn_seconds > 0:
         rack_burn(torch, args.burn_seconds, args.m)
         return 0
 
@@ -198,6 +227,7 @@ def main():
         "verified": True,
         "sample_max_abs_errors": errors,
         "gpu": torch.cuda.get_device_name(0),
+        "uuid": "GPU-" + str(torch.cuda.get_device_properties(0).uuid).removeprefix("GPU-"),
     }
     print(json.dumps(payload, ensure_ascii=False))
     return 0

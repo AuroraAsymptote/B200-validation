@@ -71,6 +71,18 @@ def collect_session_runs(session_dir: Path):
             identity = current
             doc["_source_dir"] = str(p.parent.name)
             runs_by_mod[mod] = doc
+    baseline = runs_by_mod.get("00_env")
+    if baseline:
+        for key, data in list(runs_by_mod.items()):
+            if key == "00_env":
+                continue
+            if data.get("baseline_run") != baseline.get("run") or any(
+                    row.get("uuids") and row["uuids"] != baseline["snapshot"].get(h, {}).get("uuids")
+                    for h, row in data.get("snapshot", {}).items()):
+                del runs_by_mod[key]
+        burn, recovery = runs_by_mod.get("04_burnin_12h"), runs_by_mod.get("09_recovery")
+        if recovery and burn and recovery["started"] < burn["finished"]:
+            del runs_by_mod["09_recovery"]
     return runs_by_mod
 
 

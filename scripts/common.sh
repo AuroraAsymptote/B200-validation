@@ -35,10 +35,9 @@ export REDFISH_USER="${REDFISH_USER:-}"
 export REDFISH_PASS="${REDFISH_PASS:-}"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
-# 允许在 sudo / root 或容器 root 环境下安全运行 OpenMPI 与 DCGM 多节点任务
+# 主控 MPI。DCGM 的授权必须在 nv-hostengine 服务环境单独配置。
 export OMPI_ALLOW_RUN_AS_ROOT=1
 export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
-export DCGM_MPIRUN_ALLOW_RUN_AS_ROOT=1
 
 # 零网络本地离线镜像自动探测（仅在实际启动测试模块 run_module 时调用本地 docker image inspect，绝不联网拉取）
 _has_local_img() {

@@ -72,13 +72,23 @@ else
 fi
 [[ -f probe.bin && ! -L probe.bin && -r probe.bin ]] || exit 36
 [[ "$(stat -c %s probe.bin)" -ge 4294967296 && "$(disk_of probe.bin)" == "$expected" ]] || exit 37
+(( $(stat -c %b probe.bin) * 512 >= 4294967296 )) || exit 37
+# Linux counts completed reads in 512-byte sectors. Preallocation alone can return zeros.
+sectors="/sys/class/block/${expected##*/}/stat"
+read -r _ _ before _ < "$sectors"
+check_read() {
+    read -r _ _ after _ < "$sectors"
+    echo "namespace=${expected} read_sectors_delta=$((after-before))" >&2
+    (( after - before >= 8388608 )) || { echo "NVMe 实读不足 4 GiB" >&2; exit 40; }
+}
 '''
 
 READ = GUARD + r'''
-exec fio --readonly --allow_file_create=0 --filename=probe.bin --output-format=json \
+fio --readonly --allow_file_create=0 --filename=probe.bin --output-format=json \
     --ioengine=libaio --direct=1 --size=4G --group_reporting \
     --name=read --rw=read --bs=1M --iodepth=32 \
     --name=randread --stonewall --rw=randread --bs=4k --iodepth=64 --runtime=30 --time_based
+check_read
 '''
 
 WRITE = GUARD + r'''
@@ -88,14 +98,16 @@ dir=$(mktemp -d ./gb300.XXXXXXXX)
 trap 'rm -f -- "$dir/probe"; rmdir -- "$dir"' EXIT
 fio --output-format=json --filename="$dir/probe" --ioengine=libaio --direct=1 \
     --size=4G --group_reporting \
-    --name=write --rw=write --bs=1M --iodepth=32 --verify=crc32c --do_verify=1 \
+    --name=write --rw=write --bs=1M --iodepth=32 --verify=crc32c --do_verify=1 --verify_state_save=0 \
     --name=read --stonewall --rw=read --bs=1M --iodepth=32 \
     --name=randread --stonewall --rw=randread --bs=4k --iodepth=64 --runtime=30 --time_based \
     --name=randwrite --stonewall --rw=randwrite --bs=4k --iodepth=64 --runtime=30 --time_based
+check_read
 '''
 
 BURN = GUARD + r'''
-exec fio --readonly --allow_file_create=0 --filename=probe.bin --name=burn_ro \
+fio --readonly --allow_file_create=0 --filename=probe.bin --name=burn_ro \
     --ioengine=libaio --direct=1 --size=4G --rw=randread --bs=64k --iodepth=32 \
     --time_based --runtime="$4" --output-format=json
+check_read
 '''

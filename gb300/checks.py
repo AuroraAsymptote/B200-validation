@@ -125,14 +125,14 @@ def strip_ansi(text):
 
 
 def parse_ib_lat(text):
-    """Parse perftest ib_write_lat 8-byte latency row (t_avg and 99% percentile in usec)."""
+    """Parse perftest ib_read_lat 8-byte latency row (t_avg and 99% percentile in usec)."""
     m = re.search(
         r"(?m)^\s*8\s+\d+\s+(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM
         + r")\s+(" + NUM + r")\s+(" + NUM + r")",
         text,
     )
     if not m:
-        raise ValueError("未识别 ib_write_lat 8B 延迟结果")
+        raise ValueError("未识别 ib_read_lat 8B 延迟结果")
     return {
         "min_us": number(m[1], True),
         "max_us": number(m[2], True),
@@ -515,7 +515,12 @@ def nccl_table(text):
     return rows
 
 
-def nccl(text, ranks, max_bytes=16 * 2**30):
+def nccl(text, ranks, max_bytes=16 * 2**30, op=None, min_bytes=8):
+    if op:
+        programs = re.findall(r"(?im)^#\s*Collective test (?:starting|concluded):\s*(\S+)", text)
+        normalized = {name.split("/")[-1].replace("_", "").lower().removesuffix("perf") for name in programs}
+        if normalized != {op.replace("_", "")}:
+            return "INCOMPLETE", f"NCCL 操作不符 {programs}，预期 {op}"
     cleaned = "\n".join(s for s in text.splitlines()
                         if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
     rows = [s.split() for s in cleaned.splitlines() if re.match(r"^\s*\d+\s+\d+\s+\w+", s)]
@@ -530,6 +535,8 @@ def nccl(text, ranks, max_bytes=16 * 2**30):
         # alltoall prints N/A for in-place #wrong; out-of-place #wrong must always be 0.
         if row[8] == "N/A" or int(row[8]) != 0:
             return "FAIL", f"{row[0]} 字节 out-of-place #wrong 非零 ({row[8]})"
+        if row[12] == "N/A" and op not in (None, "alltoall"):
+            return "INCOMPLETE", f"{op} 缺少 in-place 校验"
         if row[12] != "N/A" and int(row[12]) != 0:
             return "FAIL", f"{row[0]} 字节 in-place #wrong 非零 ({row[12]})"
         size = int(row[0])
@@ -543,7 +550,7 @@ def nccl(text, ranks, max_bytes=16 * 2**30):
     # Gather / scatter / alltoall round down to a multiple of nranks * 16 bytes.
     max_exp = int(round(math.log2(max_bytes)))
     expected = [2**n for n in range(3, max_exp + 1)]
-    if not all(any(0 <= n - s < align for s in sizes) for n in expected if n >= align):
+    if not all(any(0 <= n - s < align for s in sizes) for n in expected if n >= max(align, min_bytes)):
         return "INCOMPLETE", f"消息长度未覆盖至 {max_bytes // 2**30} GiB"
     if not re.search(r"out of bounds values\s*:\s*0\b", cleaned, re.I):
         return "INCOMPLETE", "缺少校验结尾"
@@ -551,15 +558,20 @@ def nccl(text, ranks, max_bytes=16 * 2**30):
     return "PASS", f"#wrong=0，≥512 MiB busbw {min(bw):.1f}–{max(bw):.1f} GB/s" + (f" ({extra})" if extra else "")
 
 
-def cutlass(text):
+def cutlass(text, kernel, rounds):
+    verify, *timed = strip_ansi(text).split("===== ROUND ")
+    for part in [verify, *timed]:
+        if (re.findall(r"Operation:\s*(\S+)", part) != [kernel] or
+                re.findall(r"Status:\s*(\S+)", part) != ["Success"] or
+                re.search(r"Disposition:\s*(Failed|Incorrect)", part)):
+            raise ValueError("CUTLASS 内核或状态不匹配")
+    if not re.search(r"Disposition:\s*Passed\b", verify) or len(timed) != rounds:
+        raise ValueError("FP4 未通过正确性校验或未完成全部计时轮次")
     rates = []
-    for part in text.split("Problem ID:"):
-        if re.search(r"Disposition:\s*Passed\b", part):
-            rates.extend(number(v, positive=True)/1000 for v in
-                         re.findall(r"Math:\s*(" + NUM + r")\s*GFLOP/s", part))
-    if not rates:
-        raise ValueError("未得到通过正确性校验的 CUTLASS 核函数")
-    return max(rates)
+    for part in timed:
+        rate, = re.findall(r"Math:\s*(" + NUM + r")\s*GFLOP/s", part)
+        rates.append(number(rate, positive=True)/1000)
+    return rates
 
 
 def _parse_bandwidth_matrices(text, names, size):

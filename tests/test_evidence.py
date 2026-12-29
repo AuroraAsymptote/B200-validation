@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -14,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from gb300 import acceptance as runner, checks, disks, excel_report, extras
 from gb300 import modules, power, preflight, rack, report_gen, specs
-from tests.test_acceptance import HOSTS, matrix, nccl_log
+from tests.test_acceptance import HOSTS, matrix, nccl_log, rank_lines
 
 
 def drives():
@@ -75,6 +76,7 @@ class Evidence(unittest.TestCase):
         run = self.run
         run.hosts = HOSTS
         run.script_dir = self.tmp
+        run.snapshot = {h: {"uuids": [f"GPU-{h}-{g}" for g in range(4)]} for h in HOSTS}
         run.status.return_value = "PASS"
         for i,h in enumerate(HOSTS):
             power.sustained_gpu(run,h)
@@ -83,7 +85,7 @@ class Evidence(unittest.TestCase):
             self.assertIn("--nproc-per-node=4",args)
             self.assertIn(f"--node-rank={i}",args)
             score = run.cmd.call_args.args[3]
-            msg = f"RACK_BURN node={i} ranks=72 rounds=9 seconds=31.02 wrong=0"
+            msg = "".join(f"RACK_GPU {i*4+g} GPU-{h}-{g}\n" for g in range(4)) + f"RACK_BURN node={i} ranks=72 rounds=9 seconds=31.02 wrong=0"
             self.assertEqual(score(msg)[0],"PASS")
             for bad in ("",msg.replace("wrong=0","wrong=2"),msg.replace("31.02","0.3"),
                         msg.replace("ranks=72","ranks=68")):
@@ -178,12 +180,66 @@ class Evidence(unittest.TestCase):
         self.assertEqual(checks.bandwidth(raw, names, 72, 650, .90)[0], "FAIL")
 
     def test_nccl_proof_and_scale(self):
-        ranks = "".join(f"# Rank {i} on host{i//4} device {i%4}\n" for i in range(72))
-        raw = ranks + "MNNVL enabled\n16 nvls channels\n" + nccl_log().replace("770 0","860 0")
+        run = self.run
+        run.hosts = HOSTS
+        run.folder.side_effect = lambda h: self.tmp / h
+        for h in HOSTS:
+            run.folder(h).mkdir()
+            (run.folder(h)/"inventory.csv").write_text("".join(f"{g},GPU-{h}-{g}\n" for g in range(4)))
+        ranks = "".join(f"# Rank {i} on t{i//4} device {i%4}\n" for i in range(72))
+        raw = rank_lines(HOSTS) + ranks + "# Collective test starting: all_reduce_perf\n" + \
+              "MNNVL busId 0x1 fabric UUID 1.2\nnRanks 72 nNodes 18 MNNVL 1\n16 nvls channels\n" + nccl_log().replace("770 0","860 0")
         for log, expected in ((raw,"PASS"), (raw.replace("MNNVL",""),"INCOMPLETE"),
                               (raw.replace("16 nvls","0 nvls"),"INCOMPLETE"),
+                              (raw.replace("MNNVL 1","MNNVL 0"),"FAIL"),
+                              (raw.replace("GPU-192.0.2.1-0","GPU-wrong"),"INCOMPLETE"),
+                              (raw.replace("all_reduce","all_gather"),"INCOMPLETE"),
+                              (raw.replace("780 0","780 N/A"),"INCOMPLETE"),
+                              (raw.replace("on t1 ","on other "),"INCOMPLETE"),
                               (raw.replace("860 0","660 0"),"FAIL"), (raw.replace(ranks,""),"INCOMPLETE")):
-            self.assertEqual(modules.score_collective(log,72,"allreduce",2**34)[0],expected)
+            self.assertEqual(modules.score_collective(log,72,"allreduce",2**34,run)[0],expected)
+
+        run.site["network"] = [dict(kind="rdma", device=f"mlx5_{i}") for i in range(4)]
+        rdma = raw.replace("MNNVL 1", "MNNVL 0") + "Using network IB\nNET/IB : Using " + \
+            " ".join(f"[{i}]mlx5_{i}:1" for i in range(4)) + "\n"
+        for log, expected in ((rdma, "PASS"), (rdma.replace("mlx5_3", "mlx5_7"), "INCOMPLETE"),
+                              (rdma.replace("MNNVL 0", "MNNVL 1"), "FAIL")):
+            self.assertEqual(modules.score_collective(log, 72, "allreduce", 2**31, run, scaleout=True)[0], expected)
+
+    def test_gpu_stream_and_collectives_reject_unattributed_output(self):
+        run = self.run
+        run.hosts = HOSTS
+        run.total_gpus = 72
+        run.trays = 18
+        run.records = []
+        run.hpc = "/opt/hpc"
+        run.script_dir = runner.REPO_ROOT
+        run.folder.side_effect = lambda h: self.tmp/h
+        for h in HOSTS:
+            run.folder(h).mkdir()
+            (run.folder(h)/"inventory.csv").write_text("".join(f"{g},GPU-{h}-{g}\n" for g in range(4)))
+        seen = set()
+        def intercept(h, name, args, check=None, *rest, **kw):
+            if name == "HBM_stream_gpu.log":
+                repeated = f"===== GPU 0 GPU-{h}-0 =====\nTriad: 6300000\n" * 4
+                self.assertNotEqual(check(repeated)[0], "PASS")
+                seen.add("stream")
+            if name == "comm_nvshmem_72_alltoall.log":
+                self.assertNotEqual(check(rank_lines(HOSTS)+"1 12.3\n")[0], "PASS")
+                good = "#alltoall_device\n1024 256 int 3.0 2.0 5.0 0.3 0.2\n"
+                self.assertEqual(check(rank_lines(HOSTS) + good)[0], "PASS")
+                seen.add("nvshmem")
+            if name == "gpu_72_hpl_mxp.log":
+                launch = "GB300_HPL ./hpl-mxp.sh " + " ".join(modules.hpl_args(run.site)) + " --cpu-affinity 0\n"
+                self.assertNotEqual(check(rank_lines(HOSTS) + launch + "PASSED\n")[0], "PASS")
+                seen.add("hpl")
+            return ""
+        run.cmd.side_effect = intercept
+        run.parallel.side_effect = lambda label, fn: fn(HOSTS[0]) if label.startswith("HBM") else None
+        with patch.object(modules, "mndiag"):
+            modules.gpu(run)
+            modules.comm(run)
+        self.assertEqual(seen, {"stream", "nvshmem", "hpl"})
 
     def test_sustained_window_interruption_and_peak(self):
         files = {i: self.tmp/str(i) for i in range(18)}
@@ -197,6 +253,22 @@ class Evidence(unittest.TestCase):
         for new_line in ("4.00 3 5200\n", "", "4.00 0 0\n"):
             files[0].write_text(original.replace("4.00 4 5200\n", new_line))
             self.assertLess(power.synchronized_window(files, 72, 0, 10)[0], 5)
+
+    def test_power_dip_vs_sustained_drop_and_idle(self):
+        path = self.tmp/"power.log"
+        rows = []
+        for t in range(24):
+            for g in range(4):
+                watts = 1200 if g == 1 and (t == 10 or t >= 16) else 1350
+                util = 0 if g == 2 and t == 13 else 99
+                rows.append(f"GPU {g} 60 62 {watts} {util} 1800 0\n")
+        power.capture_frames(self.run, "t", io.BytesIO("".join(rows).encode()), path)
+        counts = [int(row.split()[1]) for row in path.with_suffix(".frames").read_text().splitlines()]
+        self.assertEqual(counts[10], 4)
+        self.assertEqual(counts[13], 3)
+        self.assertEqual(counts[-1], 3)
+        self.assertEqual(self.run.metric.call_count, 4)
+        self.run.trip.assert_not_called()
 
     def test_thermal_trip_and_invalid_frames(self):
         path = self.tmp/"dmon.log"
@@ -243,9 +315,66 @@ class Evidence(unittest.TestCase):
         sums = root/"SHA256SUMS"
         valid = "".join(f"{digest}  {name}\n" for name in files)
         sums.write_text(valid)
-        self.assertTrue(preflight.check_bundle(root, True)["ready"])
+        self.assertFalse(preflight.check_bundle(root, True)["ready"])
         sums.write_text(valid + f"{digest}  ../outside\n")
         self.assertFalse(preflight.check_bundle(root, True)["ready"])
+
+    def test_image_requires_tag_architecture_and_layers(self):
+        archive = self.tmp/"image.tar.gz"
+        for arch, layer, valid in (("arm64", True, True), ("amd64", True, False), ("arm64", False, False)):
+            with tarfile.open(archive, "w:gz") as tar:
+                files = {"manifest.json": [dict(RepoTags=["repo:v1"], Config="config.json", Layers=["a.tar"])],
+                         "config.json": dict(os="linux", architecture=arch)}
+                if layer:
+                    files["a.tar"] = None
+                for name, obj in files.items():
+                    data = json.dumps(obj).encode() if obj else bytes(10240)
+                    item = tarfile.TarInfo(name)
+                    item.size = len(data)
+                    tar.addfile(item, io.BytesIO(data))
+            self.assertEqual(preflight.check_image(archive, "repo:v1"), valid)
+            self.assertFalse(preflight.check_image(archive, "repo:v2"))
+
+    def test_fp4_must_verify_and_time_same_kernel(self):
+        info = "Operation: sm103\nStatus: Success\n"
+        raw = info + "Disposition: Passed\n" + (
+            "===== ROUND 1 =====\n" + info + "Disposition: Not verified\nMath: 7100000 GFLOP/s\n") * 3
+        self.assertEqual(checks.cutlass(raw, "sm103", 3), [7100]*3)
+        for bad in (raw.replace("Passed", "Failed"), raw.replace("sm103", "other", 1),
+                    raw.replace("Math:", "Missing:", 1), raw + "===== ROUND 4 ====="):
+            with self.assertRaises(ValueError):
+                checks.cutlass(bad, "sm103", 3)
+
+    def test_hpl_launch_identity_grid_and_precision(self):
+        run = self.run
+        run.total_gpus, run.hosts = 72, HOSTS
+        run.folder.side_effect = lambda h: self.tmp/h
+        for h in HOSTS:
+            run.folder(h).mkdir()
+            (run.folder(h)/"inventory.csv").write_text("".join(f"{g},GPU-{h}-{g}\n" for g in range(4)))
+        args = " ".join(modules.hpl_args(run.site))
+        raw = rank_lines(HOSTS) + "GB300_HPL ./hpl-mxp.sh " + args + " --cpu-affinity 0\n"
+        modules.hpl_proof(raw, run)
+        for bad in ("PASSED\n", raw.replace("FP16", "FP8"), raw.replace("--nprow 8", "--nprow 2"),
+                    raw.replace("--n 1327104", "--n 1024"), raw.replace("GB300_RANK 3 ", "GB300_RANK 0 ")):
+            with self.assertRaises(ValueError):
+                modules.hpl_proof(bad, run)
+
+    def test_rebaseline_and_recovery_order(self):
+        def save(mod, **extra):
+            doc = dict(module=mod, run=mod, baseline_run="base", started="12:00", finished="12:15",
+                       site={"rack_id":"r1"}, snapshot={"t1":{"uuids":["GPU-A"]}})
+            doc.update(extra)
+            (self.tmp/f"gb300_{mod}.json").write_text(json.dumps(doc))
+        save("00_env", run="base")
+        save("01_gpu", snapshot={"t1":{"uuids":["GPU-B"]}})
+        save("04_burnin_12h")
+        save("09_recovery")
+        self.assertEqual(set(excel_report.collect_session_runs(self.tmp)), {"00_env","04_burnin_12h"})
+        save("09_recovery", started="12:18")
+        self.assertIn("09_recovery", excel_report.collect_session_runs(self.tmp))
+        save("00_env", run="new")
+        self.assertEqual(set(excel_report.collect_session_runs(self.tmp)), {"00_env"})
 
     def test_unknowns_and_disk_binding(self):
         host = HOSTS[0]

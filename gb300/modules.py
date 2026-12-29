@@ -87,7 +87,7 @@ def _hpc_wrap(run, mpi_args, ranks):
         c_args = ["mpirun", "--allow-run-as-root", *[x for x in c_args[1:] if x != "--allow-run-as-root"]]
     multi = ranks > run.gpus_per_tray
     return bash('''
-hpc_dir=$1; himg=$2; root_dir=$3; multi=$4; imex=$5; shift 5
+hpc_dir=$1; himg=$2; root_dir=$3; multi=$4; imex=$5; user=$6; shift 6
 if [[ -x "$hpc_dir/hpl-mxp.sh" ]]; then
     cd "$hpc_dir"
     args=()
@@ -103,7 +103,8 @@ if [[ "$multi" == "1" ]]; then
     rsh_script="$root_dir/docker_mpi_rsh.sh"
     cat > "$rsh_script" <<'EOS'
 #!/usr/bin/env bash
-ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes)
+set -eu
+ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12 -l __USER__)
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -l|-p|-o|-F|-i) ssh_opts+=("$1" "$2"); shift 2 ;;
@@ -114,15 +115,19 @@ while [[ $# -gt 0 ]]; do
 done
 ib=()
 [[ -d /dev/infiniband ]] && ib=(--device=/dev/infiniband)
-exec ssh "${ssh_opts[@]}" "$host" docker run --pull=never -i --rm --gpus all --net=host --ipc=host \
-  -e NVIDIA_IMEX_CHANNELS=__CHANNEL__ --ulimit memlock=-1 --ulimit stack=67108864 "${ib[@]}" "__HIMG__" "$@"
+# PRRTE supplies a remote shell command, possibly with exports and semicolons.
+# Quote it as one argument so those commands run inside the worker container.
+printf -v cmd '%q ' docker run --pull=never -i --rm --gpus all --net=host --ipc=host \
+    -e NVIDIA_IMEX_CHANNELS=__CHANNEL__ --ulimit memlock=-1 --ulimit stack=67108864 \
+    "${ib[@]}" --entrypoint /bin/bash "__HIMG__" -c "$*"
+exec ssh "${ssh_opts[@]}" "$host" "$cmd"
 EOS
-    sed -i "s|__HIMG__|$himg|g;s|__CHANNEL__|$imex|g" "$rsh_script"
+    sed -i "s|__HIMG__|$himg|g;s|__CHANNEL__|$imex|g;s|__USER__|$user|g" "$rsh_script"
     chmod +x "$rsh_script"
     shift  # drop leading mpirun
     exec docker run --pull=never --rm --gpus all --net=host --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
         -e NVIDIA_IMEX_CHANNELS="$imex" "${ib_arg[@]}" -v "$HOME/.ssh:/root/.ssh:ro" -v "$root_dir:$root_dir" -w /workspace "$himg" \
-        mpirun --mca plm_rsh_agent "$rsh_script" "$@"
+        mpirun --prtemca plm_ssh_no_tree_spawn 1 --prtemca plm_ssh_agent "$rsh_script" "$@"
 else
     # Single-node container run: drop any --hostfile arg
     clean=()
@@ -132,7 +137,7 @@ else
     exec docker run --pull=never --rm --gpus all --net=host --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
         "${ib_arg[@]}" -v "$root_dir:$root_dir" -w /workspace "$himg" "${clean[@]}"
 fi
-''', run.hpc, himg, str(run.root), "1" if multi else "0", str(run.site["imex_channel"]), *c_args)
+''', run.hpc, himg, str(run.root), "1" if multi else "0", str(run.site["imex_channel"]), run.user, *c_args)
 
 
 def execute(run):
@@ -145,7 +150,8 @@ def execute(run):
         if not re.fullmatch(r"[0-9a-fA-F-]{36}", value):
             return
         boot[h] = value
-        if module in ("00", "01", "02", "03", "04", "09"):
+        run.snapshot[h] = {"boot": value}
+        if module in ("00", "01", "02", "03", "04", "08", "09"):
             text = run.cmd(
                 h, "inventory.csv",
                 ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,driver_version,vbios_version",
@@ -156,6 +162,7 @@ def execute(run):
                     min_driver=run.site["min_driver_major"]))
             rows = list(csv.reader(text.splitlines(), skipinitialspace=True))
             devices[h] = rows
+            run.snapshot[h]["uuids"] = sorted(row[1] for row in rows if len(row) >= 2)
             for row in rows:
                 if len(row) == 6:
                     run.metric("03_gpu_health", h, f"GPU{row[0]}", "gpu_uuid", row[1])
@@ -173,6 +180,16 @@ def execute(run):
             run.add(HEAD, "gpu_count", ("INCOMPLETE", f"未取得 {run.total_gpus} 个唯一 GPU UUID"))
         elif len({row[4] for row in rows}) != 1:
             run.add(HEAD, "driver", ("FAIL", "托盘间驱动不一致"))
+    if module not in ("00", "09") and run.baseline:
+        for h in run.online:
+            old = run.baseline["snapshot"].get(h, {})
+            if any(old.get(key) != val for key, val in run.snapshot[h].items()):
+                run.add(h, "baseline", ("FAIL", "启动 ID 或 GPU UUID 已变化，请重做 00"))
+    if module not in ("00", "09") and run.status() != "PASS":
+        run.add(HEAD, "load", ("SKIP", "托盘或硬件身份未通过，停止加载"))
+        for h in run.online:
+            run.add(h, "load", ("SKIP", "整柜未启动负载"))
+        return
     try:
         if module in ("00", "09"):
             extras.environment(run, recovery=module == "09")
@@ -424,7 +441,7 @@ def burnin_verify(run):
                 return "FAIL", f"烤机后 NCCL {op_name} #wrong 非零或数据缺失"
             if not any(0 <= 2**30 - r["size_bytes"] < max(256, run.total_gpus * 16) for r in rows):
                 return "INCOMPLETE", "未到达 1 GiB"
-            status = score_collective(cleaned, run.total_gpus, op_name, 2**30)
+            status = score_collective(cleaned, run.total_gpus, op_name, 2**30, run)
             if status[0] != "PASS":
                 return status
             checked_ops += 1
@@ -529,6 +546,40 @@ def mndiag(run, plugin, tag, params, budget):
         run.add(HEAD, dest.name, result, optional=not matrix)
 
 
+# Every process records its physical device before entering an HPC launcher.
+RANK_EXEC = r'''
+g=$OMPI_COMM_WORLD_LOCAL_RANK
+mapfile -t ids < <(nvidia-smi --query-gpu=uuid --format=csv,noheader)
+[[ ${#ids[@]} == 4 && $g -lt 4 ]]
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=$(IFS=,; echo "${ids[*]}")
+printf 'GB300_RANK %s %s %s %s %s\n' "$OMPI_COMM_WORLD_RANK" "$OMPI_COMM_WORLD_SIZE" \
+    "$(hostname -s)" "$g" "${ids[g]}"
+if [[ $OMPI_COMM_WORLD_RANK == 0 && $1 == ./hpl-mxp.sh ]]; then
+    printf 'GB300_HPL %s\n' "$*"
+fi
+exec "$@"
+'''
+
+
+def rank_proof(text, run, n, host=HEAD):
+    hosts = run.hosts[:n//4] if host == HEAD else [host]
+    expected = {h: {int(row[0]): row[1] for row in csv.reader(
+        stored(run, h, "inventory.csv").splitlines(), skipinitialspace=True)} for h in hosts}
+    rows = re.findall(r"(?m)^GB300_RANK (\d+) (\d+) (\S+) (\d+) (GPU-\S+)", text)
+    if len(rows) != n or {int(row[0]) for row in rows} != set(range(n)):
+        raise ValueError(f"MPI 实际 rank 不全或重复 {len(rows)}/{n}")
+    mapping = {}
+    for rank, size, name, gpu, uid in rows:
+        i, g = int(rank), int(gpu)
+        if int(size) != n or i % 4 != g or expected[hosts[i//4]].get(g) != uid:
+            raise ValueError(f"rank {i} 的托盘、GPU 序号或 UUID 不符")
+        mapping[i] = (name, g)
+    if len(set(mapping.values())) != n or len({v[0] for v in mapping.values()}) != len(hosts):
+        raise ValueError("MPI 主机名或设备重复")
+    return mapping
+
+
 def mpi(run, relative, params, ranks=None, with_gpu_affinity=True):
     g_cnt = run.gpus_per_tray
     if ranks is None:
@@ -543,8 +594,44 @@ def mpi(run, relative, params, ranks=None, with_gpu_affinity=True):
             path.write_text("\n".join(run.hosts[:ranks//g_cnt]) + "\n", encoding="utf-8")
         args.extend(["--hostfile", str(path)])
     affinity = AFFINITY if with_gpu_affinity else AFFINITY[:4]
-    return [*args, "-np", str(ranks), "--map-by", f"ppr:{g_cnt}:node", "--bind-to", "none",
-            "--wdir", run.hpc, f"./{relative}", *params, *affinity]
+    command = [f"./{relative}", *params, *affinity] if relative else ["/bin/true"]
+    command = bash(RANK_EXEC, *command)
+    return [*args, "-np", str(ranks), "--map-by", f"ppr:{g_cnt}:node", "--rank-by", "slot",
+            "--bind-to", "none", "--wdir", run.hpc, *command]
+
+
+def hpl_args(site, tray=False, fp8=False):
+    prefix = "hpl_single_" if tray else "hpl_"
+    return ["--nprow", str(site[prefix+"nprow"]), "--npcol", str(site[prefix+"npcol"]),
+            "--nporder", "row", "--n", str(site[prefix+"n"]), "--nb", str(site["hpl_nb"]),
+            "--sloppy-type", "FP8" if fp8 else site["hpl_type"]]
+
+
+def hpl_proof(text, run, host=HEAD, fp8=False):
+    tray = host != HEAD
+    rank_proof(text, run, 4 if tray else run.total_gpus, host)
+    launch = "GB300_HPL ./hpl-mxp.sh " + " ".join(hpl_args(run.site, tray, fp8))
+    if launch + " " not in text:
+        raise ValueError("HPL-MxP 启动规模或精度不符")
+
+
+def launch_check(run):
+    """Use the exact same hosts and container launchers as the real workloads."""
+    n = run.total_gpus
+    if os.name == "posix":
+        with open(BOOT[-1], encoding="utf-8") as f:
+            if f.read().strip() != run.snapshot[run.hosts[0]]["boot"]:
+                run.add(HEAD, "controller", ("FAIL", "请在清单第一台托盘 T01 执行"))
+                return
+    def verify(text):
+        mapping = rank_proof(text, run, n)
+        return "PASS", f"已核对 {len(mapping)} 个 MPI 进程的托盘和 GPU UUID"
+    run.cmd(HEAD, "mpi_ranks.log", _hpc_wrap(run, mpi(run, "", [], n), n), verify, 240)
+    if run.status() == "PASS":
+        mndiag(run, "mnnvbandwidth", "dcgm_launch",
+               "mnnvbandwidth.targetNumPairs=72;mnnvbandwidth.bufferSize=8;mnnvbandwidth.testSamples=1", 300)
+    if run.status() == "PASS":
+        run.parallel("72 卡 torchrun / AllReduce 启动验证", lambda h: power.sustained_gpu(run, h, probe=True))
 
 
 def gemm(run, h, mode, values):
@@ -589,6 +676,7 @@ exit "$rc"
     if not raw:
         return
     def summary(t):
+        rank_proof(raw, run, g_cnt, h)
         if re.search(r"\b(failed|incorrect|mismatch)\b|(?:errors?|drops?)\s*[:=]\s*[1-9]", t+"\n"+raw, re.I):
             return "FAIL", "GEMM 错误或掉速"
         blocks = t.split("===== GPU ")[1:]
@@ -702,7 +790,8 @@ pids=()
 for g in "$@"; do
     (
         date +%s%N > "$tmp/$g.start"
-        CUDA_VISIBLE_DEVICES="$g" numactl --cpunodebind="$node" --membind="$node" \
+        id=$(nvidia-smi -i "$g" --query-gpu=uuid --format=csv,noheader)
+        CUDA_VISIBLE_DEVICES="$id" numactl --cpunodebind="$node" --membind="$node" \
             nvbandwidth --format json -t host_to_device_memcpy_ce device_to_host_memcpy_ce > "$tmp/$g.json"
         date +%s%N > "$tmp/$g.end"
     ) &
@@ -744,40 +833,26 @@ def gpu(run):
     rounds = run.site["gemm_rounds"]
     mnk = str(run.site["gemm_mnk"])
     gemm_helper = str(run.script_dir / "tools" / "gpu_gemm_bench.py")
-    gemm_specs = [
-        ("bf16", "bf16", False),
-        ("fp8", "fe4m3", False),
-        ("fp4", "fe2m1", False),
-        ("tf32", "tf32", True),
-        ("fp64", "f64", True),
-    ]
-    for label, dtype, is_opt in gemm_specs:
+    fp4_kernel = run.site["kernels"].get("fp4") or (run.script_dir/"configs/fp4_kernel.txt").read_text().strip()
+    for label in ("bf16", "fp8", "fp4", "tf32", "fp64"):
         values = {}
-        def benchmark(h, label=label, dtype=dtype, is_opt=is_opt):
+        is_opt = label in ("tf32", "fp64")
+        def benchmark(h):
             uuids = {int(row[0]): row[1] for row in csv.reader(
                 stored(run, h, "inventory.csv").splitlines(), skipinitialspace=True)}
             from concurrent.futures import ThreadPoolExecutor
             def on_gpu(g):
-                operation = "block_scaled_gemm" if label == "fp4" else "gemm"
-                kernel = run.site["kernels"].get(label, "")
-                def score(t, g=g):
-                    t_strip = t.strip()
-                    if t_strip.startswith("{"):
-                        doc = json.loads(t_strip)
-                        if not doc.get("verified") or len(doc.get("sample_max_abs_errors", [])) != rounds+1:
-                            return "FAIL", "GEMM 数值校验失败"
-                        val = ck.number(doc["median_tflops"], positive=True)
-                        values[f"{h}/GPU{g}"] = val
-                        run.metric("06_gpu_compute", h, f"GPU{g}", f"{label}_median_tflops",
-                                   val, "TFLOP/s", note=f"shape={doc.get('shape')} rounds={doc.get('round_tflops')}")
-                        return ck.threshold(val, run.site["minima"].get(label), "TFLOP/s")
-                    if re.search(r"Disposition:\s*(Failed|Incorrect)|Status:\s*(Error|Failed)", t, re.I):
-                        return "FAIL", "CUTLASS 验证失败"
-                    per_round = []
-                    for chunk in t.split("===== ROUND ")[1:]:
-                        per_round.append(ck.cutlass(chunk))
-                    if len(per_round) != rounds:
-                        return "INCOMPLETE", f"CUTLASS 轮数 {len(per_round)}/{rounds}"
+                def score(t):
+                    if label == "fp4":
+                        per_round = ck.cutlass(t, fp4_kernel, rounds)
+                    else:
+                        doc = json.loads(t)
+                        size = min(int(mnk), 8192) if label == "fp64" else int(mnk)
+                        if (doc["uuid"] != uuids[g] or doc["dtype"] != label or doc["shape"] != [size]*3
+                                or not doc["verified"] or len(doc["sample_max_abs_errors"]) != rounds+1
+                                or len(doc["round_tflops"]) != rounds):
+                            return "FAIL", "GEMM 设备、规格或数值校验不符"
+                        per_round = [ck.number(v, positive=True) for v in doc["round_tflops"]]
                     value = statistics.median(per_round)
                     values[f"{h}/GPU{g}"] = value
                     run.metric("06_gpu_compute", h, f"GPU{g}", f"{label}_median_tflops",
@@ -786,29 +861,27 @@ def gpu(run):
                     return ck.threshold(value, run.site["minima"].get(label), "TFLOP/s")
                 pimg = _cfg_img(run, "pytorch_image", "GB300_PYTORCH_IMAGE")
                 run.cmd(h, f"{label}_gpu{g}.log", bash('''
-uuid=$1; cbin=$2; op=$3; dt=$4; kernel=$5; rounds=$6; helper=$7; label=$8; mnk=$9; pimg=${10}
+uuid=$1; cbin=$2; kernel=$3; rounds=$4; helper=$5; label=$6; mnk=$7; pimg=$8
 export CUDA_VISIBLE_DEVICES="$uuid"
-if command -v "$cbin" >/dev/null 2>&1; then
-    extra=()
-    [[ -n "$kernel" ]] && extra+=("--kernels=$kernel")
-    cur_mnk="$mnk"
-    [[ "$label" == "fp64" && "$cur_mnk" -gt 8192 ]] && cur_mnk=8192
+if [[ "$label" == fp4 ]]; then
+    args=(--operation=block_scaled_gemm --kernels="$kernel" --A=fe2m1 --B=fe2m1)
+    "$cbin" "${args[@]}" --m=1024 --n=1024 --k=1536 --verification-enabled=true \
+        --verification-required=true --verification-providers=host --warmup-iterations=1 --profiling-iterations=1
     for ((r=1; r<=rounds; r++)); do
         echo "===== ROUND $r ====="
-        "$cbin" --operation="$op" --A="$dt" --B="$dt" \
-            --m="$cur_mnk" --n="$cur_mnk" --k="$cur_mnk" --verification-enabled=true \
-            --warmup-iterations=20 --profiling-iterations=50 "${extra[@]}"
+        "$cbin" "${args[@]}" --m="$mnk" --n="$mnk" --k="$mnk" --verification-enabled=false \
+            --warmup-iterations=20 --profiling-iterations=50
     done
-elif [[ -f "$helper" ]] && python3 -c "import torch" >/dev/null 2>&1; then
-    exec python3 "$helper" --dtype "$label" --m "$mnk" --n "$mnk" --k "$mnk" --rounds "$rounds"
-elif [[ -f "$helper" && -n "$pimg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$pimg" >/dev/null 2>&1; then
-    exec docker run --pull=never --rm --gpus all --ipc=host --ulimit memlock=-1 \
-        -e CUDA_VISIBLE_DEVICES="$uuid" -v "$helper:/tmp/gpu_gemm_bench.py:ro" "$pimg" \
-        python3 /tmp/gpu_gemm_bench.py --dtype "$label" --m "$mnk" --n "$mnk" --k "$mnk" --rounds "$rounds"
 else
-    exit 77
+    args=(--dtype "$label" --m "$mnk" --n "$mnk" --k "$mnk" --rounds "$rounds")
+    if [[ -n "$pimg" ]]; then
+        exec docker run --pull=never --rm --gpus all --ipc=host --ulimit memlock=-1 \
+            -e CUDA_VISIBLE_DEVICES="$uuid" -v "$helper:/tmp/gpu_gemm_bench.py:ro" --entrypoint python3 \
+            "$pimg" /tmp/gpu_gemm_bench.py "${args[@]}"
+    fi
+    exec python3 "$helper" "${args[@]}"
 fi
-''', uuids[g], run.site["cutlass_bin"], operation, dtype, kernel, str(rounds),
+''', uuids[g], run.site["cutlass_bin"], fp4_kernel, str(rounds),
                         gemm_helper, label, mnk, pimg), score, 2400, optional=is_opt, allow_skip=True)
             with ThreadPoolExecutor(max_workers=g_cnt) as pool:
                 list(pool.map(on_gpu, range(g_cnt)))
@@ -836,13 +909,19 @@ fi
                 lambda t: ck.bandwidth(t, HBM_EXTRA, g_cnt), 1800, optional=True, allow_skip=True)
         # HPC-Benchmarks GPU STREAM measures true R+W HBM3e Triad (directly matching 8 TB/s spec)
         def parse_gpu_stream(t):
-            triads = re.findall(r"(?im)^\s*Triad:\s*([\d.]+)", t)
-            if len(triads) != g_cnt:
-                return "INCOMPLETE", f"GPU STREAM 仅识别 {len(triads)}/{g_cnt} 卡"
-            vals = [ck.number(v, True) / 1e6 for v in triads]
-            for gid, tbs in enumerate(vals):
-                run.metric("06_gpu_compute", h, f"GPU{gid}", "hbm_stream_triad_tbs",
-                           round(tbs, 4), "TB/s")
+            blocks = re.findall(r"(?ms)^===== GPU (\d+) (GPU-\S+) =====\n(.*?)(?=^===== GPU |\Z)", t)
+            uuids = {int(row[0]): row[1] for row in csv.reader(
+                stored(run, h, "inventory.csv").splitlines(), skipinitialspace=True)}
+            if len(blocks) != g_cnt or {int(i): u for i, u, _ in blocks} != uuids:
+                return "INCOMPLETE", "GPU STREAM 设备标识缺失或重复"
+            vals = []
+            for idx, _, body in blocks:
+                triads = re.findall(r"(?im)^\s*Triad:\s*([\d.]+)", body)
+                if len(triads) != 1 or re.search(r"failed|validation error", body, re.I):
+                    return "FAIL", f"GPU{idx} STREAM 输出异常"
+                tbs = ck.number(triads[0], True) / 1e6
+                vals.append(tbs)
+                run.metric("06_gpu_compute", h, f"GPU{idx}", "hbm_stream_triad_tbs", round(tbs, 4), "TB/s")
             if min(vals) < run.site["minima"]["hbm_stream"]:
                 return "FAIL", f"GPU STREAM 低于下限 {min(vals):.3f} TB/s"
             return "PASS", f"GPU STREAM Triad min={min(vals):.3f} max={max(vals):.3f} TB/s"
@@ -850,14 +929,17 @@ fi
 hpc_dir=$1; n_gpu=$2; himg=$3
 if [[ -x "$hpc_dir/stream-gpu-test.sh" ]]; then
     for ((g=0; g<n_gpu; g++)); do
-        echo "===== GPU $g ====="
-        "$hpc_dir/stream-gpu-test.sh" --d "$g"
+        id=$(nvidia-smi -i "$g" --query-gpu=uuid --format=csv,noheader)
+        echo "===== GPU $g $id ====="
+        CUDA_VISIBLE_DEVICES="$id" "$hpc_dir/stream-gpu-test.sh" --d 0
     done
 elif [[ -n "$himg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1; then
     exec docker run --pull=never --rm --gpus all --ipc=host --ulimit memlock=-1 -w /workspace "$himg" bash -c '
+        set -e
         for ((g=0; g<$1; g++)); do
-            echo "===== GPU $g ====="
-            ./stream-gpu-test.sh --d "$g"
+            id=$(nvidia-smi -i "$g" --query-gpu=uuid --format=csv,noheader)
+            echo "===== GPU $g $id ====="
+            CUDA_VISIBLE_DEVICES="$id" ./stream-gpu-test.sh --d 0
         done
     ' _ "$n_gpu"
 else
@@ -904,6 +986,7 @@ fi
         tray_hpl = {}
         def run_tray_hpl(h):
             def score_tray_hpl(t):
+                hpl_proof(t, run, h)
                 plain = ck.strip_ansi(t)
                 cleaned = "\n".join(s for s in plain.splitlines()
                                     if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
@@ -917,12 +1000,8 @@ fi
                     tray_hpl[h] = tf
                     run.metric("06_gpu_compute", h, "tray", "hpl_mxp_tray_tflops", round(tf, 2), "TFLOP/s")
                     return "PASS", f"单托盘 HPL-MxP {tf:.1f} TFLOP/s"
-                return "PASS", "单托盘 HPL-MxP 残差通过"
-            hpl_tray_args = mpi(run, "hpl-mxp.sh", [
-                "--nprow", str(run.site["hpl_single_nprow"]),
-                "--npcol", str(run.site["hpl_single_npcol"]),
-                "--nporder", "row", "--n", str(run.site["hpl_single_n"]),
-                "--nb", str(run.site["hpl_nb"]), "--sloppy-type", run.site["hpl_type"]], g_cnt)
+                return "INCOMPLETE", "缺少 HPL-MxP 性能摘要"
+            hpl_tray_args = mpi(run, "hpl-mxp.sh", hpl_args(run.site, tray=True), g_cnt)
             run.cmd(h, f"gpu_{g_cnt}_hpl_mxp_tray.log",
                     _hpc_wrap(run, hpl_tray_args, g_cnt) if himg else
                     bash('[[ -x "$1/hpl-mxp.sh" ]] || exit 77; cd "$1"; shift; exec "$@"',
@@ -934,6 +1013,7 @@ fi
 
     run.log("整柜 HPL-MxP")
     def hpl(t, tag_suffix=""):
+        hpl_proof(t, run, fp8=bool(tag_suffix))
         plain = ck.strip_ansi(t)
         cleaned = "\n".join(s for s in plain.splitlines()
                             if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
@@ -941,11 +1021,13 @@ fi
             return "FAIL", "残差校验失败"
         if not re.search(r"\bPASSED\b", cleaned):
             return "INCOMPLETE", "未找到 PASSED"
-        if not tag_suffix:
-            run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_residual_passed", 1)
+        if not re.search(r"(?i)(?:residual|Ax\s*-\s*b|norm.*?Ax)", cleaned):
+            return "INCOMPLETE", "缺少 HPL-MxP 残差记录"
         mxp = re.search(r"(?m)^\s*GFLOPS\s*=\s*(" + ck.NUM + r"),\s*per GPU\s*=\s*(" + ck.NUM + r")", cleaned)
         lu = re.search(r"(?m)^\s*LU GFLOPS\s*=\s*(" + ck.NUM + r"),\s*per GPU\s*=\s*(" + ck.NUM + r")", cleaned)
         if mxp:
+            if not tag_suffix:
+                run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_residual_passed", 1)
             pf = ck.number(mxp[1], True) / 1e6
             pg = ck.number(mxp[2], True) / 1e3
             run.metric("01_rack_joint", HEAD, "rack", f"hpl_mxp{tag_suffix}_pflops", round(pf, 4), "PFLOP/s",
@@ -958,25 +1040,14 @@ fi
                            "PFLOP/s", note=f"per_gpu={lu_pg:.2f} TFLOP/s")
                 lu_note = f"，LU {lu_pf:.3f} PFLOP/s ({lu_pg:.1f} TFLOP/s/卡)"
             return "PASS", f"残差通过 HPL-MxP {pf:.3f} PFLOP/s ({pg:.1f} TFLOP/s/卡){lu_note}"
-        lines = [s.strip() for s in cleaned.splitlines() if re.match(r"^\s*W\S*\s+\d+", s)]
-        if lines and not tag_suffix:
-            run.metric("01_rack_joint", HEAD, "rack", "hpl_mxp_summary", lines[-1])
-        return "PASS", "残差通过 " + (lines[-1] if lines else "，算力见原日志")
+        return "INCOMPLETE", "缺少整柜 HPL-MxP 性能摘要"
     run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp.log",
-            _hpc_wrap(run, mpi(run, "hpl-mxp.sh", [
-                "--nprow", str(run.site["hpl_nprow"]), "--npcol", str(run.site["hpl_npcol"]),
-                "--nporder", "row", "--n", str(run.site["hpl_n"]),
-                "--nb", str(run.site["hpl_nb"]), "--sloppy-type", run.site["hpl_type"]], run.total_gpus),
-                run.total_gpus),
+            _hpc_wrap(run, mpi(run, "hpl-mxp.sh", hpl_args(run.site), run.total_gpus), run.total_gpus),
             lambda t: hpl(t, ""), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None, allow_skip=True)
     if run.site.get("hpl_extra_fp8") and run.site["hpl_type"] != "FP8":
         run.log("整柜 HPL-MxP (FP8 极限算力)")
         run.cmd(HEAD, f"gpu_{run.total_gpus}_hpl_mxp_fp8.log",
-                _hpc_wrap(run, mpi(run, "hpl-mxp.sh", [
-                    "--nprow", str(run.site["hpl_nprow"]), "--npcol", str(run.site["hpl_npcol"]),
-                    "--nporder", "row", "--n", str(run.site["hpl_n"]),
-                    "--nb", str(run.site["hpl_nb"]), "--sloppy-type", "FP8"], run.total_gpus),
-                    run.total_gpus),
+                _hpc_wrap(run, mpi(run, "hpl-mxp.sh", hpl_args(run.site, fp8=True), run.total_gpus), run.total_gpus),
                 lambda t: hpl(t, "_fp8"), 10800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
                 optional=True, allow_skip=True)
     run.parallel("DCGM Level 4", lambda h: diag(run, h, "4", "gpu_diag_r4.json"))
@@ -990,18 +1061,34 @@ def nccl_env(run, n):
     return flags
 
 
-def score_collective(text, n, op, size):
-    result = ck.nccl(text, n, max_bytes=size)
+def score_collective(text, n, op, size, run=None, host=HEAD, scaleout=False):
+    result = ck.nccl(text, n, max_bytes=size, op=op, min_bytes=2**23 if scaleout else 8)
     if result[0] != "PASS":
         return result
     ranks = re.findall(r"(?m)^#\s+Rank\s+(\d+).*?\bon\s+(\S+)\s+device\s+(\d+)", text)
-    if ({int(row[0]) for row in ranks} != set(range(n)) or len({(h, g) for _, h, g in ranks}) != n
-            or len({h for _, h, _ in ranks}) != n // 4):
-        return "INCOMPLETE", f"NCCL 缺少 {n} 个独立 rank/设备映射"
-    if n > 4 and not re.search(r"(?i)\bMNNVL\b.*(?:enabled|clique|domain|fabric|nodes)", text):
-        return "INCOMPLETE", "缺少 NCCL MNNVL 初始化证据"
-    if n > 4 and op == "allreduce" and not re.search(r"(?i)\b[1-9]\d* nvls channels\b", text):
-        return "INCOMPLETE", "NVLS 通道未确认"
+    actual = {int(i): (h.split(".")[0], int(g)) for i, h, g in ranks}
+    try:
+        mapped = rank_proof(text, run, n, host) if run else {}
+    except ValueError as exc:
+        return "INCOMPLETE", str(exc)
+    if len(ranks) != n or actual != mapped:
+        return "INCOMPLETE", f"NCCL {n} 个 rank 与现场 GPU 映射不符"
+    if scaleout:
+        if re.search(r"\bMNNVL 1\b|NET/Socket\s*:", text):
+            return "FAIL", "外部 RDMA 测试误用 MNNVL 或 Socket"
+        devices = {r["device"] for r in run.site["network"] if r["kind"] == "rdma"}
+        used = set(re.findall(r"NET/IB.*?\b(mlx5_\d+):\d+", text))
+        used.update(re.findall(r"\[\d+\](mlx5_\d+):\d+", text))
+        if not devices <= used or not re.search(r"Using network IB\b", text):
+            return "INCOMPLETE", "四轨 RDMA 或 NCCL IB 网络未确认"
+        return result
+    if n > 4:
+        if re.search(rf"\bnRanks {n}\b.*\bMNNVL 0\b|\bMNNVL disabled\b", text, re.I):
+            return "FAIL", "MNNVL 未启用"
+        if not re.search(rf"\bnRanks {n}\b.*\bMNNVL 1\b|\bMNNVL enabled\b", text, re.I):
+            return "INCOMPLETE", "缺少 NCCL MNNVL 启用证据"
+        if op == "allreduce" and not re.search(r"(?i)\b[1-9]\d* nvls channels\b", text):
+            return "INCOMPLETE", "NVLS 通道未确认"
     if op == "allreduce":
         refs = {4: (681.03, 685.19), 8: (838.38, 841.63), 64: (897.52, 930.48), 72: (883.45, 918.77)}
         for row in ck.nccl_table(text):
@@ -1060,7 +1147,7 @@ def comm(run):
             wrapped_args = _hpc_wrap(run, args, n)
             def launch(h, op=op, n=n, args=wrapped_args):
                 raw = run.cmd(h, f"comm_nccl_{n}_{op}.log", args,
-                              lambda t: score_collective(t, n, op, max_bytes), 3600,
+                              lambda t: score_collective(t, n, op, max_bytes, run, h), 3600,
                               cwd=run.hpc if (h == HEAD and os.path.isdir(run.hpc)) else None,
                               allow_skip=True)
                 if raw:
@@ -1068,7 +1155,7 @@ def comm(run):
                     if vm and not nccl_ver_seen:
                         nccl_ver_seen.append(vm[1])
                         run.metric("02_inventory", HEAD, "rack", "nccl_version", vm[1])
-                    if n == run.total_gpus and score_collective(raw, n, op, max_bytes)[0] == "PASS":
+                    if n == run.total_gpus and run.records[-1]["status"] == "PASS":
                         core_ops_ok.add(op)
                     align = max(n * 16, 256)
                     for row in ck.nccl_table(raw):
@@ -1090,28 +1177,34 @@ def comm(run):
         ex_args[1:1] = nccl_env(run, run.total_gpus)
         run.cmd(HEAD, f"comm_nccl_{run.total_gpus}_{extra_op}.log",
                 _hpc_wrap(run, ex_args, run.total_gpus),
-                lambda t: ck.nccl(t, run.total_gpus, max_bytes=max_bytes), 3600,
+                lambda t: score_collective(t, run.total_gpus, extra_op, max_bytes, run), 3600,
                 cwd=run.hpc if os.path.isdir(run.hpc) else None, optional=True, allow_skip=True)
     if core_ops_ok:
         run.metric("01_rack_joint", HEAD, "rack", "nccl_core_ops_recorded", len(core_ops_ok))
     def nvshmem(t):
+        rank_proof(t, run, run.total_gpus)
         cleaned = "\n".join(s for s in t.splitlines()
                             if not re.search(r"UCX\s+ERROR\s+cuDevicePrimaryCtxGetState", s))
         if re.search(r"timed? ?out|\berror\b|\bfailed\b", cleaned, re.I):
             return "FAIL", "NVSHMEM 超时或错误"
-        rows = re.findall(
-            r"(?m)^\s*(\d+)\s+\d+\s+\S+\s+(?:thread|warp|block)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)",
-            cleaned)
-        if rows:
-            lats = [ck.number(r[1], True) for r in rows]
-            bws = [ck.number(r[3]) for r in rows]
-            run.metric("04_comm_interconnect", HEAD, f"{run.total_gpus}GPU_nvshmem",
-                       "nvshmem_alltoall_max_busbw", round(max(bws), 3), "GB/s",
-                       note=f"min_lat={min(lats):.2f}us rows={len(rows)}")
-            return "PASS", f"NVSHMEM {len(rows)} 行，最小延迟 {min(lats):.2f}μs，最大 busbw {max(bws):.2f} GB/s"
-        if not re.search(r"(?m)^\s*\|?\s*\d+\s+[|\s]*\d+\.\d+", cleaned):
-            return "INCOMPLETE", "未识别延迟数据"
-        return "PASS", "延迟曲线见日志"
+        if re.search(r"(?im)^\s*#?\s*all[_ -]?to[_ -]?all\b|^#\s*alltoall_device\b", cleaned):
+            # Device tables contain scope + latency, or latency + min/max (v2).
+            lats, bws = [], []
+            for line in cleaned.splitlines():
+                row = line.split()
+                if len(row) not in (7, 8) or not row[0].isdigit() or not row[1].isdigit():
+                    continue
+                if len(row) == 7 and row[3].lower() not in ("thread", "warp", "block"):
+                    continue
+                if int(row[0]) > 0 and int(row[1]) > 0:
+                    lats.append(ck.number(row[4 if len(row) == 7 else 3], True))
+                    bws.append(ck.number(row[-1]))
+            if bws and max(bws) > 0:
+                run.metric("04_comm_interconnect", HEAD, f"{run.total_gpus}GPU_nvshmem",
+                           "nvshmem_alltoall_max_busbw", round(max(bws), 3), "GB/s",
+                           note=f"min_lat={min(lats):.2f}us rows={len(lats)}")
+                return "PASS", f"NVSHMEM {len(lats)} 行，最小延迟 {min(lats):.2f}μs，最大 busbw {max(bws):.2f} GB/s"
+        return "INCOMPLETE", "缺少 NVSHMEM AlltoAll 实测数据"
     run.cmd(HEAD, f"comm_nvshmem_{run.total_gpus}_alltoall.log",
             _hpc_wrap(run, mpi(run, "microbenchmarks/nvshmem_device_tests.sh",
                                ["--op", "alltoall", "--test-params", "-s 1024 -e 16777216"],

@@ -51,6 +51,11 @@ CPU_INFO = ("Architecture: aarch64\nSocket(s): 2\nCPU(s): 144\n"
             "Core(s) per socket: 72\nThread(s) per core: 1\n")
 
 
+def rank_lines(hosts):
+    return "".join(f"GB300_RANK {4*i+g} {4*len(hosts)} t{i} {g} GPU-{h}-{g}\n"
+                   for i,h in enumerate(hosts) for g in range(4))
+
+
 def nccl_log():
     return "# size #wrong #wrong\n" + "".join(
         f"{2**i} 1 float sum -1 2.3 3.4 770 0 2.4 3.5 780 0\n" for i in range(3, 35)
@@ -125,7 +130,7 @@ class Checks(unittest.TestCase):
             "reachable": True,
             "cmds": {"nvidia-smi", "nvidia-imex-ctl", "dcgmi", "nvcc", "mpirun", "nvbandwidth",
                      "cutlass_profiler", "stream", "stress-ng", "numactl", "nvme", "fio",
-                     "iperf3", "ib_write_bw", "ib_write_lat", "ipmitool", "gcc"},
+                     "iperf3", "ib_write_bw", "ib_read_lat", "ipmitool", "gcc"},
             "files": {"hpl-mxp.sh", "gemm_tests.sh", "nccl_tests.sh", "nvshmem_device_tests.sh"},
             "MULTINODE_PLUGIN": "1",
             "PYTORCH": "0",
@@ -223,11 +228,11 @@ class Checks(unittest.TestCase):
         rows = ck.nccl_table(nccl_log())
         self.assertTrue(any(r["size_bytes"] == 2**33 and r["oop_busbw"] == 770.0 for r in rows))
         alltoall_log = ("# size #wrong #wrong\n"
-                        + "".join(f"{max(112, (2**i) - ((2**i) % 112))} 1 float none -1 2.3 3.4 645.3 0 2.4 3.5 658.9 N/A\n"
-                                  for i in range(7, 34))
+                        + "".join(f"{(2**i) - ((2**i) % (72*16))} 1 float none -1 2.3 3.4 645.3 0 2.4 3.5 658.9 N/A\n"
+                                  for i in range(11, 34))
                         + "# Out of bounds values : 0 OK\n")
-        self.assertEqual(ck.nccl(alltoall_log, 7, max_bytes=8 * 2**30)[0], "PASS")
-        self.assertEqual(ck.nccl(alltoall_log.replace("645.3 0", "645.3 1", 1), 7, max_bytes=8 * 2**30)[0], "FAIL")
+        self.assertEqual(ck.nccl(alltoall_log, 72, max_bytes=8 * 2**30)[0], "PASS")
+        self.assertEqual(ck.nccl(alltoall_log.replace("645.3 0", "645.3 1", 1), 72, max_bytes=8 * 2**30)[0], "FAIL")
         # Verify nccl_tests.sh is invoked WITHOUT --gpu-affinity (avoiding single-GPU rank isolation bug)
         with patch.dict(os.environ, SSH_USER="root", HPC_BENCH_DIR="/opt/hpc",
                         DCGM_LOG_DIR="/tmp", LOG_BASE="/tmp", REPORT_DIR="/tmp"):
@@ -243,7 +248,7 @@ class Checks(unittest.TestCase):
              "clat_ns": {"mean": 15000, "percentile": {"99.000000": 45000}}}}
             for n in ("read", "randread")]})
         self.assertEqual(extras.fio_result(ro_doc, {}, allow_write=False)[0], "PASS")
-        # ANSI stripping + ib_write_lat parsing + dmon_stats extraction
+        # ANSI stripping + ib_read_lat parsing + dmon_stats extraction
         ansi_line = "\x1b[0;31m       GFLOPS = 4.0654e+05, per GPU =   58076.50\x1b[0m"
         self.assertIn("GFLOPS = 4.0654e+05", ck.strip_ansi(ansi_line))
         self.assertNotIn("\x1b", ck.strip_ansi(ansi_line))
@@ -360,18 +365,22 @@ class Rack(unittest.TestCase):
                     matrix(["multinode_"+n for n in modules.SUT], 72, 810))
             return 0, json.dumps(mn_report(plugin))
         if args[0] == "mpirun":
-            if any("nvshmem" in arg for arg in args):
-                return 0, "1024 9.81\n"
             n = int(args[args.index("-np")+1])
+            proof = rank_lines(HOSTS[:n//4] if n > 4 else [h])
+            if any("nvshmem" in arg for arg in args):
+                return 0, proof + "alltoall\n1024 32 float block 9.81 1.2 2.3\n"
+            if "/bin/true" in args:
+                return 0, proof
+            op = args[args.index("--op")+1]
             ranks = "".join(f"# Rank {i} on t{i//4} device {i%4}\n" for i in range(n))
-            return 0, ranks + "MNNVL enabled\n16 nvls channels\n" + nccl_log().replace("770 0", "850 0")
+            return 0, proof + ranks + f"# Collective test starting: {op}_perf\nMNNVL enabled\n16 nvls channels\n" + nccl_log().replace("770 0", "850 0")
         raise AssertionError(f"unexpected {args}")
 
     def fake_process(self, args, **opts):
         host = runner.HEAD
         if args[0] == "ssh":
             host = args[-2].split("@")[1]
-            args = shlex.split(args[-1])[6:]
+            args = shlex.split(args[-1])[7:]
         self.calls.append((host, args))
         rc, raw = self.reply(host, args)
         opts["stdout"].write(raw.encode())
@@ -515,13 +524,19 @@ class Rack(unittest.TestCase):
                     tests = [dict(name=n,test_summary={"status":"Pass"},results=rows) for n in names]
                     return 0,json.dumps({"DCGM Diagnostic":{"test_categories":[{"tests":tests}]}})
                 if "stream-gpu-test" in joined:
-                    return 0, "Triad: 6250000\n"*4
+                    return 0, "".join(f"===== GPU {i} GPU-{h}-{i} =====\nTriad: 6250000\n" for i in range(4))
                 if "nvbandwidth --format" in joined:
                     cases = [dict(name=n,status="Passed",bandwidth_matrix=[[190]]) for n in modules.C2C[:2]]
                     return 0, "".join(f"=== {g} 1 10\n" + json.dumps(dict(nvbandwidth=dict(testcases=cases))) +
                                       "\n" for g in args[-2:])
                 if "cutlass_profiler" in joined:
-                    return 0,"===== ROUND 1 =====\nProblem ID: 1\nDisposition: Passed\nMath: 7000000 GFLOP/s\n"*3
+                    uid, _, kernel, _, _, label, _, _ = args[-8:]
+                    if label == "fp4":
+                        kernel_run = f"Operation: {kernel}\nStatus: Success\n"
+                        return 0, kernel_run + "Disposition: Passed\n" + (
+                            "===== ROUND 1 =====\n" + kernel_run + "Math: 7000000 GFLOP/s\n")*3
+                    return 0, json.dumps(dict(uuid=uid, dtype=label, verified=True, sample_max_abs_errors=[0]*4,
+                                              round_tflops=[7000]*3, shape=[8192 if label == "fp64" else 16384]*3))
                 if "cpu_fma_fp64" in joined:
                     return 0, ("=== single ===\n" + "".join(
                         f"core={i} verified=1 vec_elems=2 elapsed_s=5.01 fp64_fma_gops=52.1\n" for i in (0,72)) +
@@ -540,7 +555,7 @@ class Rack(unittest.TestCase):
                         "0 errors\n" if "--correctness" in args else "Mean: 48000\n") for i in range(4))
                 if "tar -czf" in joined:
                     return 77,""
-                return 0,"rank 0 GEMM\n"
+                return 0,rank_lines([h]) + "rank 0 GEMM\n"
             if cmd == "nvbandwidth":
                 names = args[args.index("-t")+1:]
                 cases = [dict(name=n,status="Passed",bandwidth_matrix=[[3100]*4]) for n in names]
@@ -548,7 +563,8 @@ class Rack(unittest.TestCase):
             if cmd == "env" and "cutlass_profiler" in args:
                 return 0,"Problem ID: 1\nDisposition: Passed\nMath: 1440000 GFLOP/s\n"
             if cmd == "mpirun":
-                return 0, ("  ||Ax-b||_oo = 1.15e-04 ...... PASSED\n"
+                launch = "GB300_HPL " + " ".join(args[args.index("./hpl-mxp.sh"):]) + "\n"
+                return 0, rank_lines(HOSTS if h == runner.HEAD else [h]) + launch + ("  ||Ax-b||_oo = 1.15e-04 ...... PASSED\n"
                            "\x1b[0;31m       GFLOPS = 4.0654e+05, per GPU =   58076.50\x1b[0m\n"
                            "    LU GFLOPS = 5.1503e+06, per GPU =  735750.86\x1b[0;34m\n")
             if cmd in ("tar","cat") and args != modules.BOOT and "meminfo" not in args[-1]:
@@ -602,6 +618,7 @@ class Rack(unittest.TestCase):
         from concurrent.futures import Future
         run = self.make("04_burnin_12h", 43200)
         run.online = HOSTS
+        run.snapshot = {h: {"uuids": [f"GPU-{h}-{g}" for g in range(4)]} for h in HOSTS}
         run.add(runner.HEAD, "baseline", ("PASS", "mock"))
         def watch(w):
             for h in HOSTS:
@@ -611,7 +628,8 @@ class Rack(unittest.TestCase):
             return True
         def launch(h, args):
             self.assertIn(runner.OWNED_JOB, args)
-            return 0,f"RACK_BURN node={HOSTS.index(h)} ranks=72 rounds=432000 seconds=43230 wrong=0\n"
+            prefix = "".join(f"RACK_GPU {HOSTS.index(h)*4+g} GPU-{h}-{g}\n" for g in range(4))
+            return 0,prefix+f"RACK_BURN node={HOSTS.index(h)} ranks=72 rounds=432000 seconds=43230 wrong=0\n"
         def enter(owner):
             owner.jobs = [Future() for _ in range(72)]
             return owner
@@ -643,8 +661,14 @@ class Rack(unittest.TestCase):
         rebooted = False
         zero_domain = False
         def reply(h, args):
+            if args[0] == "mpirun" or "mndiag" in args:
+                return original(h,args)
+            if "--check-ranks" in args:
+                return 0,"".join(f"RACK_GPU {HOSTS.index(h)*4+g} GPU-{h}-{g}\n" for g in range(4))+"PROBE_OK\n"
             if args == modules.BOOT:
                 rc, value = original(h, args)
+                if h == HOSTS[0] and os.name == "posix" and not rebooted:
+                    return rc, Path(modules.BOOT[-1]).read_text()
                 return rc, ("1"+value[1:] if rebooted else value)
             if args[0] in ("nvidia-imex-ctl", "nvidia-smi") and "-x" not in args:
                 return original(h, args)
@@ -654,6 +678,8 @@ class Rack(unittest.TestCase):
                         f"<clusterUuid>{cu}</clusterUuid><cliqueId>0</cliqueId></fabric></gpu>")
                 return 0,"<log>"+"".join(card.replace("<gpu>", f"<gpu><uuid>GPU-{h}-{g}</uuid>")
                                           for g in range(4))+"</log>"
+            if args[0] == "bash" and "nvcc --version" in " ".join(args):
+                return 0, "CUDA release 13.0"
             if args[0] == "ipmitool":
                 return 0, "CPU | 01 | ok | 2.3 | 50 degrees C"
             if args[0] == "bash" and "fw_ver" in " ".join(args):
@@ -725,9 +751,11 @@ class Rack(unittest.TestCase):
                 return 0, ("===RAIL===\n"+reply(h,[cmd])[1]+"\n")*size
             if args[0]=="iperf3":
                 return 0,'{"end":{"sum_received":{"bits_per_second":180000000000}}}'
-            if args[0]=="ib_write_bw":
+            if Path(args[0]).name=="ib_write_bw":
                 return 0,"  1048576   123456   0.00    755.75    5.3\n"
-            if args[0]=="ib_write_lat":
+            if Path(args[0]).name=="ib_read_lat":
+                if not args[-1].startswith("10."):
+                    return 0, "Connection closed\n"
                 return 0," 8       2000          3.81           6.42         3.95               3.96           0.12             4.07\n"
             if args[0]=="ping":
                 return 0,"3 packets transmitted, 3 received, 0% packet loss\n"
@@ -749,10 +777,10 @@ class Rack(unittest.TestCase):
                 patch.object(extras, "network_identity", identity):
             extras.network(run)
         self.assertEqual(run.status(),"PASS",[r for r in run.records if r["status"]!="PASS"][:2])
-        for name, count in (("iperf3",72), ("ib_write_bw",144), ("ib_write_lat",72)):
-            self.assertEqual(len([c for _,c in self.calls if c[0]==name]),count)
+        for name, count in (("iperf3",72), ("ib_write_bw",144), ("ib_read_lat",144)):
+            self.assertEqual(len([c for _,c in self.calls if Path(c[0]).name==name]),count)
         self.assertEqual(len([m for m in run.metrics if m["name"].startswith("concurrent_")]),72)
-        self.assertTrue(any(m["name"]=="rdma_8b_avg_lat_us" for m in run.metrics))
+        self.assertEqual(sum(m["name"]=="rdma_8b_avg_lat_us" for m in run.metrics), 72)
         self.assertTrue(any(m["name"]=="negotiated_rate_gbps" and m["value"]==800.0 for m in run.metrics))
 
     def test_meter_and_no_hidden_password(self):

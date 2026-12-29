@@ -15,14 +15,16 @@
 
 ## 现场执行
 
-先看 [测试手册](docs/GB300测试手册.md)。在各托盘同一路径部署同一版本，准备好驱动、IMEX、DCGM 多节点插件、CUDA、HPC-Benchmarks、CUTLASS、PyTorch 和宿主机工具。离线物料在联网准备机制作。
+先看 [测试手册](docs/GB300测试手册.md)。在联网的 Ubuntu 24.04 准备机上制作离线包。需要 `apt-utils`、Ubuntu 签名密钥、Python 3、curl 或 wget，以及能访问 NGC 的 Docker、crane 或 skopeo。准备机可用 x86_64 或 ARM64。
 
 ```bash
 bash run_gb300.sh --download --all-with-images
 bash run_gb300.sh --check-bundle ./offline_bundle
 ```
 
-在主控配置现场清单。模板中的机柜编号、固件、盘位、网络、管理接口和仪表范围需按交付文件填写。实际配置文件已被 Git 忽略。请保留示例文件作为模板。
+校验涵盖固定版本源码、DCGM、ARM64 依赖解析以及三份镜像的标签、平台和层清单。各计算托盘先由交付方配好驱动、IMEX、DOCA、CUDA 13 开发工具和 Docker GPU 运行时。排空任务后在各托盘执行 `sudo bash offline_bundle/install_on_gb300.sh`。脚本会重启 DCGM。若已批准用 root 启动 DCGM 多机测试，**仅 T01** 的安装命令追加 `--dcgm-root`。同一版本的仓库须部署到各托盘相同绝对路径。
+
+在 T01 配置现场清单。模板中的机柜编号、固件、盘位、网络、管理接口和仪表范围需按交付文件填写。实际配置文件已被 Git 忽略。请保留示例文件作为模板。
 
 ```bash
 cp -n configs/hosts.txt.example configs/hosts.txt
@@ -33,6 +35,8 @@ echo "$SESSION_ID"
 bash run_gb300.sh --check --mode cluster
 bash run_gb300.sh --full
 ```
+
+预检查托盘、依赖和仪表。00 会实际启动 72 个 MPI 进程，检查 DCGM 多机通信，再跑一次 72 卡 torchrun AllReduce，按托盘清单和 UUID 核对设备。**重跑 00 后，旧基线下的模块成绩不再计入本轮验收。**
 
 `--full` 依次执行 `00 01 02 05 06 07 08 03 04`。遇到未通过模块停止后续队列，问题处理后用同一会话编号继续。`--all-perf` 到 03 为止。`--run 05,06` 可单独复测 CPU 和内存。03 和 04 均要求本会话已有通过的 00 基线。**默认只读测盘，系统盘永不写测。** 功耗和长稳在获批的供电、冷却和维护窗口内执行。
 

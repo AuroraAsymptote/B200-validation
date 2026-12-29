@@ -166,7 +166,7 @@ class HostBurnCompanion:
                                                       d["slot"], str(self.duration)), disk_check)
         self.job(h, "burn_cpu_vm.log", ["stress-ng", "--cpu", "120",
                  "--cpu-method", "matrixprod", "--vm", "16", "--vm-bytes", "75%", "--vm-keep",
-                 "--vm-method", "write64", "--verify", "--metrics-brief", "--stdout",
+                 "--vm-method", "gray", "--verify", "--metrics-brief", "--stdout",
                  "--timeout", f"{self.duration}s"], cpu_check)
 
     def temperatures(self):
@@ -212,6 +212,11 @@ class HostBurnCompanion:
 
 def capture_frames(run, h, stream, path):
     """Timestamp complete frames at the controller, on one monotonic clock."""
+    # A single power transient can occur at a collective boundary. Require
+    # every GPU to sustain the same power target over a short moving window.
+    from collections import deque
+    power_window = [deque(maxlen=10) for _ in range(run.gpus_per_tray)]
+    quality = [dict(busy=0, met=0, low=0, longest=0, minimum=None) for _ in power_window]
     frame = {}
     expected = set(range(run.gpus_per_tray))
     ceilings = run.site["sensor_max_c"]
@@ -233,7 +238,21 @@ def capture_frames(run, h, stream, path):
                     run.trip("thermal_trip", f"{h}/GPU{g} 核心 {gpu} HBM {hbm} 限频 {parts[7]}")
                 if not (0 < gpu and 0 < hbm and 0 <= util <= 100 and watts > 0):
                     raise ValueError("温度、功耗或利用率读数无效")
-                frame[g] = (int(util >= 80 and watts >= run.site["gpu_min_w"]), watts)
+                window = power_window[g]
+                window.append(watts)
+                avg = sum(window) / len(window)
+                active = util >= 80 and avg >= run.site["gpu_min_w"]
+                q = quality[g]
+                if util >= 80:
+                    q["busy"] += 1
+                    q["met"] += int(watts >= run.site["gpu_min_w"])
+                    q["low"] = 0 if active else q["low"] + 1
+                    q["longest"] = max(q["low"], q["longest"])
+                    if len(window) == 10:
+                        q["minimum"] = min(avg, q["minimum"] or avg)
+                else:
+                    q["low"] = 0
+                frame[g] = (int(active), watts)
                 if set(frame) == expected:
                     print(time.monotonic(), sum(a for a, _ in frame.values()),
                           sum(b for _, b in frame.values()), file=frames, flush=True)
@@ -243,6 +262,11 @@ def capture_frames(run, h, stream, path):
         run.trip("dmon_capture", f"{h} {exc}")
     finally:
         stream.close()
+    for g, q in enumerate(quality):
+        if q["busy"] and q["minimum"] is not None:
+            run.metric("05_power_burnin", h, f"GPU{g}", f"{path.stem}_power_met_pct",
+                       round(100 * q["met"] / q["busy"], 4), "%",
+                       note=f"min_10_samples={q['minimum']:.1f}W longest_below={q['longest']} samples")
 
 
 def synchronized_window(files, count, start, end, max_age=1.75):
@@ -388,6 +412,22 @@ def sample(meter, ca_file):
     return fields
 
 
+def meter_faults(meter, data):
+    if set(data) != set(meter["fields"]):
+        raise ValueError("返回字段不齐")
+    failed = []
+    for key, value in data.items():
+        if key in ("health", "redundancy", "leak"):
+            expected = meter.get("expected", {}).get(key, False if key == "leak" else "OK")
+            if value != expected:
+                failed.append(key)
+        elif key in meter.get("ranges", {}):
+            lo, hi = meter["ranges"][key]
+            if not lo <= ck.number(value) <= hi:
+                failed.append(key)
+    return failed
+
+
 def monitor_meter(run, meter, stop, index):
     name = f"meter_{index}.jsonl"
     values = {}
@@ -398,19 +438,10 @@ def monitor_meter(run, meter, stop, index):
             while not stop.is_set():
                 data = sample(meter, run.site["ca_file"])
                 count += 1
-                if set(data) != set(meter["fields"]):
-                    raise ValueError("返回字段不齐")
+                failed = meter_faults(meter, data)
                 for key, value in data.items():
-                    if key in ("health", "redundancy", "leak"):
-                        if value != meter.get("expected", {}).get(key, False if key == "leak" else "OK"):
-                            failed.append(key)
-                    else:
-                        val = ck.number(value)
-                        values.setdefault(key, []).append(val)
-                        if key in meter.get("ranges", {}):
-                            lo, hi = meter["ranges"][key]
-                            if not lo <= val <= hi:
-                                failed.append(key)
+                    if key not in ("health", "redundancy", "leak"):
+                        values.setdefault(key, []).append(ck.number(value))
                 if failed:
                     run.trip("meter_trip", f"仪表 {index} 越界 {sorted(set(failed))}")
                 print(json.dumps(dict(timestamp=time.time(), values=data)), file=f, flush=True)
@@ -511,18 +542,26 @@ def stress(run, is_power):
             worker.join()
 
 
-def sustained_gpu(run, h):
+def sustained_gpu(run, h, probe=False):
     from gb300.modules import bash, _cfg_img
     node = run.hosts.index(h)
     helper = str(run.script_dir / "tools" / "gpu_gemm_bench.py")
     image = _cfg_img(run, "pytorch_image", "GB300_PYTORCH_IMAGE")
     def check(text):
+        found = re.findall(r"(?m)^RACK_GPU (\d+) (GPU-\S+)$", text)
+        if (len(found) != 4 or {int(i) for i, _ in found} != set(range(node*4, node*4+4))
+                or sorted(uid for _, uid in found) != run.snapshot[h]["uuids"]):
+            return "INCOMPLETE", f"{h} 分布式 GPU UUID 或 rank 不匹配"
+        if probe:
+            return ck.verdict("PROBE_OK" in text, "72 卡 AllReduce 启动验证")
         match = re.search(r"RACK_BURN node=(\d+) ranks=72 rounds=(\d+) seconds=([\d.]+) wrong=0\b", text)
         if not match or int(match[1]) != node or not int(match[2]) or float(match[3]) < run.seconds:
             return "INCOMPLETE", "缺少完整的 72 卡带载校验"
         run.metric("05_power_burnin", h, "tray", "verified_collectives", int(match[2]))
         return "PASS", match[0]
-    run.cmd(h, "rack_burn.log", bash(r'''
+    workload = ["--check-ranks"] if probe else ["--burn-seconds", str(run.seconds + 30),
+                                               "--m", str(run.site["gemm_mnk"])]
+    run.cmd(h, "torch_probe.log" if probe else "rack_burn.log", bash(r'''
 img=$1; helper=$2; channel=$3; shift 3
 export OMP_NUM_THREADS=1 NCCL_MNNVL_ENABLE=1
 if [[ -n "$img" ]]; then
@@ -533,8 +572,7 @@ fi
 exec python3 "$@"
 ''', image, helper, str(run.site["imex_channel"]), "-m", "torch.distributed.run",
           "--nnodes=18", "--nproc-per-node=4", f"--node-rank={node}", f"--master-addr={run.hosts[0]}",
-          "--master-port=29500", helper, "--burn-seconds", str(run.seconds + 30),
-          "--m", str(run.site["gemm_mnk"])), check, run.seconds + 240, supervised=True)
+          "--master-port=29500", helper, *workload), check, 240 if probe else run.seconds + 240, supervised=True)
     if not run.cancel.is_set() and run.status(h) != "PASS":
         run.trip("rack_burn", f"{h} 联合负载退出或校验失败")
 

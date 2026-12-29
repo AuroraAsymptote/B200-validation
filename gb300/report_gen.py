@@ -68,7 +68,7 @@ def hardware_coverage(runs):
                                    "hbm_stream_triad_tbs", "hbm_copy_sm_gbs", "c2c_h2d_gbs", "c2c_d2h_gbs")),
             ("05_cpu", "Grace", 2, ("single_core_fp64_fma_gops",)),
             ("05_cpu", "核", 144, ("core_fp64_fma_gops",)),
-            ("06_memory", "内存", 2, ("local_triad_gbs",)),
+            ("06_memory", "内存", 2, ("local_triad_gbs", "remote_triad_gbs")),
             ("07_storage", "NVMe", 3, ("fio_read_gbs", "fio_randread_iops")),
             ("08_network", "网口", 6, ("negotiated_rate_gbps", "fec_err_delta", "link_downed_delta")),
             ("04_burnin_12h", "长稳 GPU", 4, ("burnin_power_avg_w",))):
@@ -180,7 +180,7 @@ def generate_session_report(session_dir: Path):
                 verdict = "低于复核线 [重点关注]"
             elif (not higher_better) and check_v > ref_line:
                 verdict = "超出限值 [重点关注]"
-        if stat_dict and stat_dict["count"] > 1 and stat_dict["min_med_ratio"] < 0.90:
+        if higher_better and stat_dict and stat_dict["count"] > 1 and stat_dict["min_med_ratio"] < 0.90:
             verdict = "个体离散过大(慢卡/慢盘) [重点关注]"
 
         comp_rows.append({
@@ -251,7 +251,7 @@ def generate_session_report(session_dir: Path):
              _metric_stats(all_metrics, "throughput_gbps", lambda e: e.startswith("rdma_")), None, True)
     add_comp("外部网络", "CX-8 多轨同向并发总吞吐", "Gb/s", arch["cx8_rate_gbps"] * arch["cx8_nics_per_tray"], None,
              _metric_stats(all_metrics, "concurrent_rdma_total_gbps"), None, True)
-    add_comp("外部网络", "CX-8 RDMA 8B 写延迟", "us", 2.8, 10.0,
+    add_comp("外部网络", "CX-8 RDMA 8B 读延迟", "us", None, 10.0,
              _metric_stats(all_metrics, "rdma_8b_avg_lat_us"), None, False)
     add_comp("外部网络", "BF3 B3240 TCP 单口吞吐", "Gb/s", arch["bf3_port_rate_gbps"], thr["bf3_tcp_port_min_gbps"],
              _metric_stats(all_metrics, "throughput_gbps", lambda e: e.startswith("tcp_")), None, True)

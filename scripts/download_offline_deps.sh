@@ -17,6 +17,10 @@ SBSA_REPO="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/s
 URL_CUDA_KEYRING="${SBSA_REPO}/cuda-keyring_1.1-1_all.deb"
 
 DCGM_ARM64_DEBS=(
+  "dcgmi_4.8.0-2_arm64.deb"
+  "libdcgm_4.8.0-2_arm64.deb"
+  "nv-hostengine_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-python3_4.8.0-2_arm64.deb"
   "datacenter-gpu-manager-4-core_4.8.0-2_arm64.deb"
   "datacenter-gpu-manager-4-cuda13_4.8.0-2_arm64.deb"
   "datacenter-gpu-manager-4-proprietary_4.8.0-2_arm64.deb"
@@ -45,21 +49,16 @@ IMG_DCGM="nvcr.io/nvidia/cloud-native/dcgm:4.8.0-ubuntu24.04"
 
 # 3. 官方联网核验 GitHub Release 固定版本源码包
 declare -A SOURCE_URLS=(
+  ["argparse-v3.2.tar.gz"]="https://github.com/p-ranav/argparse/archive/refs/tags/v3.2.tar.gz"
+  ["perftest-24.01.0.tar.gz"]="https://ports.ubuntu.com/ubuntu-ports/pool/universe/p/perftest/perftest_24.01.0+0.38.orig.tar.gz"
   ["nvbandwidth-v1.0.0.tar.gz"]="https://github.com/NVIDIA/nvbandwidth/archive/refs/tags/v1.0.0.tar.gz"
   ["nvloom-v2.3.0.tar.gz"]="https://github.com/NVIDIA/nvloom/archive/refs/tags/v2.3.0.tar.gz"
   ["cutlass-v4.9.1.tar.gz"]="https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.9.1.tar.gz"
   ["nccl-tests-v2.22.0.tar.gz"]="https://github.com/NVIDIA/nccl-tests/archive/refs/tags/v2.22.0.tar.gz"
-  ["STREAM-master.tar.gz"]="https://github.com/jeffhammond/STREAM/archive/refs/heads/master.tar.gz"
+  ["STREAM-6703f75.tar.gz"]="https://codeload.github.com/jeffhammond/STREAM/tar.gz/6703f7504a38a8da96b353cadafa64d3c2d7a2d3"
   ["gdrcopy-v2.7.tar.gz"]="https://github.com/NVIDIA/gdrcopy/archive/refs/tags/v2.7.tar.gz"
   ["open-nvdebug-v2.2.0.tar.gz"]="https://github.com/NVIDIA/open-nvdebug/archive/refs/tags/nvdebug-v2.2.0-release.tar.gz"
   ["cuda-samples-v13.5.tar.gz"]="https://github.com/NVIDIA/cuda-samples/archive/refs/tags/v13.5.tar.gz"
-)
-
-APT_PACKAGES=(
-  fio libaio1t64 stress-ng iperf3 nvme-cli ipmitool numactl
-  perftest rdma-core ibverbs-utils ethtool pciutils dmidecode
-  openmpi-bin libopenmpi-dev pdsh rasdaemon rsync tmux
-  gcc g++ make cmake ninja-build libboost-program-options-dev iproute2 iputils-ping libnuma-dev
 )
 
 usage() {
@@ -73,7 +72,7 @@ usage() {
   --debs                仅下载 CUDA ARM64 Keyring 与 DCGM 4.8.0-2 (含 multinode-cuda13) ARM64 离线 deb 包
   --sources             仅下载开源基准源码包 (nvbandwidth v1.0.0 / nvloom v2.3.0 / CUTLASS v4.9.1 / STREAM 等)
   --images              仅拉取并导出 NGC linux/arm64 容器镜像 (hpc-benchmarks:26.11 / pytorch:26.12-py3 / dcgm:4.8.0)
-  --apt                 仅缓存 Ubuntu 24.04 (noble) arm64 宿主机系统工具离线 .deb 包
+  --apt                 需先准备 --debs，再缓存 Ubuntu 24.04 (noble) arm64 宿主机系统工具离线 .deb 包
   --out <DIR>           指定离线包输出目录 (默认: ./offline_bundle)
   --dry-run             仅打印将要下载的链接与命令，不实际下载
   -h, --help            显示本帮助说明
@@ -105,20 +104,26 @@ done
 fetch_url() {
   local url=$1
   local dest=$2
+  local expected
+  expected=$(awk -v file="${dest#"$OUT_DIR/"}" '$2==file {print $1}' "$REPO_ROOT/configs/offline.sha256")
+  [[ -n "$expected" ]] || { echo "缺少固定哈希 $dest"; exit 1; }
   echo "  -> 下载: $url"
   echo "     目标: $dest"
   if (( DRY_RUN == 1 )); then
     return 0
   fi
   mkdir -p "$(dirname "$dest")"
+  if [[ -f "$dest" ]] && echo "$expected  $dest" | sha256sum -c --status; then return; fi
   if command -v curl >/dev/null 2>&1; then
-    curl -fL --retry 3 --retry-delay 2 -C - -o "$dest" "$url"
+    curl -fL --retry 3 --retry-delay 2 -o "$dest.part" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -c -O "$dest" "$url"
+    wget -O "$dest.part" "$url"
   else
     echo "错误: 需要安装 curl 或 wget" >&2
     exit 1
   fi
+  echo "$expected  $dest.part" | sha256sum -c -
+  mv -f "$dest.part" "$dest"
 }
 
 pull_arm64_image() {
@@ -171,49 +176,8 @@ write_helper_scripts() {
    - https://enterprise-support.nvidia.com/s/
 EOF
 
-  cat > "$OUT_DIR/install_on_gb300.sh" <<'EOF'
-#!/usr/bin/env bash
-# 在离线 GB300 计算托盘（Ubuntu 24.04 ARM64，需 sudo / root 权限）上离线安装工具包、DCGM 4.8 多节点包与容器镜像
-set -euo pipefail
-if [[ $EUID -ne 0 ]]; then
-  echo "请使用 sudo 运行本离线安装脚本: sudo bash $0" >&2
-  exit 1
-fi
-BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-cd "$BUNDLE_DIR"
-[[ $(dpkg --print-architecture) == arm64 ]] || { echo "需使用 arm64 主机"; exit 1; }
-sha256sum -c SHA256SUMS
-command -v docker
-command -v nvcc
-echo "[1/4] 核对依赖并安装系统工具及 DCGM"
-packages=(./apt_arm64/*.deb ./debs/dcgm/*.deb)
-apt-get --no-download --no-remove -s install "${packages[@]}"
-apt-get --no-download --no-remove -y install "${packages[@]}"
-systemctl enable --now nvidia-dcgm
-systemctl is-active --quiet nvidia-dcgm
-echo "[2/4] 导入本地容器镜像"
-for img in images/*.tar*; do
-  docker load -i "$img"
-done
-echo "[3/4] 构建 STREAM 和 nvbandwidth"
-tmpdir=$(mktemp -d)
-trap 'rm -rf -- "$tmpdir"' EXIT
-tar -xzf sources/STREAM-master.tar.gz -C "$tmpdir"
-gcc -O3 -fopenmp -DSTREAM_ARRAY_SIZE=200000000 -DNTIMES=20 "$tmpdir/STREAM-master/stream.c" -o /usr/local/bin/stream
-mkdir "$tmpdir/nvb"
-tar -xzf sources/nvbandwidth-v1.0.0.tar.gz --strip-components=1 -C "$tmpdir/nvb"
-cmake -S "$tmpdir/nvb" -B "$tmpdir/nvb-build" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$tmpdir/nvb-build" --parallel 4
-install -m 755 "$tmpdir/nvb-build/nvbandwidth" /usr/local/bin/nvbandwidth
-/usr/local/bin/nvbandwidth --help >/dev/null
-echo "[4/4] 核对 FP4 profiler"
-if ! command -v cutlass_profiler >/dev/null; then
-  echo "请按手册使用离线 CUTLASS 源码构建 SM103a profiler，再运行预检" >&2
-  exit 1
-fi
-echo "基础依赖导入完成。请逐托盘检查 helper 路径并运行 --check。"
-EOF
+  cp "$SCRIPT_DIR"/{install_on_gb300.sh,apt_offline.sh} "$OUT_DIR/"
+  cp "$REPO_ROOT/configs/fp4_kernel.txt" "$OUT_DIR/"
   chmod +x "$OUT_DIR/install_on_gb300.sh"
 }
 
@@ -243,24 +207,9 @@ if (( DO_APT == 1 )); then
   echo ""
   echo "[阶段 3] 缓存 Ubuntu 24.04 (noble) arm64 宿主机工具 .deb 包..."
   if (( DRY_RUN == 1 )); then
-    echo "  -> [DRY-RUN] 将缓存 arm64 APT 包: ${APT_PACKAGES[*]}"
+    echo "  -> Ubuntu 24.04 apt-get (arm64) 解析 DCGM 和宿主机依赖"
   else
-    mkdir -p "${OUT_DIR}/apt_arm64"
-    host_arch=$(uname -m)
-    if command -v docker >/dev/null 2>&1; then
-      echo "  当前主机为 ${host_arch}，通过 Docker (ubuntu:24.04 linux/arm64) 递归下载 ARM64 deb 依赖..."
-      docker run --rm --platform linux/arm64 -v "${OUT_DIR}/apt_arm64:/out" ubuntu:24.04 bash -c "
-        set -e
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -y
-        apt-get install -y --download-only -o Dir::Cache::archives=/out ${APT_PACKAGES[*]}
-        rm -f /out/lock /out/partial/* 2>/dev/null || true
-        rmdir /out/partial 2>/dev/null || true
-      "
-    else
-      echo "递归下载依赖需可运行 linux/arm64 Ubuntu 24.04 的 Docker" >&2
-      exit 1
-    fi
+    bash "$SCRIPT_DIR/apt_offline.sh" download "$OUT_DIR"
   fi
 fi
 
@@ -281,7 +230,9 @@ if (( DRY_RUN == 0 )); then
     cd "$OUT_DIR"
     rm -f SHA256SUMS
     mkdir -p debs sources images apt_arm64
-    find debs sources images apt_arm64 install_on_gb300.sh -type f -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+    inputs=(debs sources images apt_arm64 install_on_gb300.sh apt_offline.sh fp4_kernel.txt)
+    if [[ -f Packages ]]; then inputs+=(Packages); fi
+    find "${inputs[@]}" -type f \( -name '*.deb' -o -name '*.tar.gz' -o -name '*.sh' -o -name fp4_kernel.txt -o -name Packages \) -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
   )
   if (( DO_DEBS && DO_SOURCES && DO_IMAGES && DO_APT )); then
     bash "${SCRIPT_DIR}/check_env.sh" --mode bundle --bundle-dir "$OUT_DIR" --verify-hash

@@ -206,7 +206,7 @@ exit 0
                          'else exit 77; fi', dcgm_img)
                     if dcgm_img else ["dcgmi", "-v"])
         dcgm = run.cmd(h, "dcgm.log", dcgm_cmd, version, allow_skip=True)
-        toolkit = run.cmd(h, "nvcc.log", ["nvcc", "--version"], cuda, optional=True, allow_skip=True)
+        toolkit = run.cmd(h, "nvcc.log", bash('export PATH="/usr/local/cuda/bin:$PATH"; exec nvcc --version'), cuda)
         if cards and len(cards[0]) >= 5:
             run.metric("02_inventory", h, "tray", "driver_version", cards[0][4].strip())
         if toolkit:
@@ -227,7 +227,7 @@ for tool in "$@"; do
     echo "MISSING $tool"
 done
 ''', "mpirun", "dcgmi", "nvidia-smi", "nvbandwidth", "ipmitool", "nvme", "fio",
-                 "iperf3", "ib_write_bw", "ib_write_lat", "rdma", "stress-ng", "numactl",
+                 "iperf3", "/opt/gb300/bin/ib_write_bw", "/opt/gb300/bin/ib_read_lat", "rdma", "stress-ng", "numactl",
                  "stdbuf", "gcc", "ethtool",
                  run.site["cutlass_bin"], run.site["stream_bin"], f"{run.hpc}/hpl-mxp.sh",
                  *(f"{run.hpc}/microbenchmarks/{name}.sh" for name in (
@@ -296,6 +296,12 @@ done
                    or run.site["manual_evidence"][k].strip().lower() in ("", "n/a", "todo", "待填", "none")]
         run.add(HEAD, "physical_evidence", ("INCOMPLETE" if missing else "PASS",
                                             f"现场人工凭证编号缺失 {missing}，签收前须复核原件"))
+    if not recovery and run.status() == "PASS":
+        from gb300 import modules
+        run.parallel("确认空闲后进行多机启动验证", lambda h: run.cmd(h, "idle.log",
+                     ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], ck.idle))
+        if run.status() == "PASS":
+            modules.launch_check(run)
     if recovery:
         prior = run.site["baseline"]
         if not prior:
@@ -307,6 +313,9 @@ done
                 return
             prior = choices[-1]
         baseline = json.loads(Path(prior).read_text(encoding="utf-8"))
+        if baseline.get("run") != run.baseline.get("run") or baseline.get("session_id") != run.session_id:
+            run.add(HEAD, "baseline", ("INCOMPLETE", "恢复必须使用本会话最后一次 00 基线"))
+            return
         if set(baseline["snapshot"]) != set(run.hosts):
             run.add(HEAD, "baseline", ("INCOMPLETE", "基线托盘与本次清单不匹配"))
             return
@@ -495,10 +504,10 @@ OMP_NUM_THREADS="$2" OMP_PROC_BIND=spread numactl --cpunodebind="$1" --membind="
                              'OMP_NUM_THREADS="$3" OMP_PROC_BIND=spread numactl --cpunodebind="$1" --membind="$2" "$4"',
                              str(s), str(other), str(cores_per_socket), run.site["stream_bin"]),
                         lambda t, sock=s: parse_stream(t, "remote_triad_gbs", False, f"CPU{sock}"),
-                        900, optional=True, allow_skip=True)
+                        900, allow_skip=True)
 
     args = (["--cpu", "0", "--cpu-method", "matrixprod"] if cpu else
-            ["--vm", "36", "--vm-bytes", "80%", "--vm-keep", "--vm-method", "write64"])
+            ["--vm", "36", "--vm-bytes", "80%", "--vm-keep", "--vm-method", "gray"])
     def stress(t):
         if re.search(r"failed:\s*[1-9]|metrics untrustworthy:\s*[1-9]|\bFAIL\b|unsuccessful run", t, re.I):
             return "FAIL", "stress-ng 报错或结果不可信"
@@ -771,7 +780,7 @@ def network(run):
                     args += ["-s", "-1"] if server else ["-c", ips[peer], "-t", "30", "-P", "8"]
                 else:
                     msg_sz = int(rail.get("msg_size", run.site["rdma_msg_size"]))
-                    args = ["ib_write_bw", "-d", rail["device"], "-i", str(rail.get("port", 1)),
+                    args = ["/opt/gb300/bin/ib_write_bw", "-d", rail["device"], "-i", str(rail.get("port", 1)),
                             "-p", port, "-D", "30", "-q", "16", "-s", str(msg_sz), "--report_gbits", "-F"]
                     if "use_cuda" in rail:
                         args.extend([f"--use_cuda={rail['use_cuda']}"])
@@ -800,34 +809,34 @@ def network(run):
                 run.cmd(h, f"{kind}_{i}_{'server' if server else 'client'}.log", args, score, 90,
                         allow_skip=True)
             run.parallel(f"{kind} 网络 {i} 方向 {direction}", pair)
-        if kind == "rdma":
-            def lat_pair(h, i=i, rail=rail, ips=ips):
-                idx = run.hosts.index(h)
-                peer = idx ^ 1
-                if peer >= len(run.hosts) or run.hosts[peer] not in run.online:
-                    return
-                server = idx % 2 == 0
-                port = str(18615 + i)
-                args = ["ib_write_lat", "-d", rail["device"], "-i", str(rail.get("port", 1)),
-                        "-p", port, "-s", "8", "-n", "2000", "-F"]
-                if "use_cuda" in rail:
-                    args.extend([f"--use_cuda={rail['use_cuda']}"])
-                    if rail.get("use_cuda_dmabuf"):
-                        args.append("--use_cuda_dmabuf")
-                if "gid_index" in rail:
-                    args.extend(["-x", str(rail["gid_index"])])
-                if not server:
-                    args.append(ips[peer])
-                    time.sleep(2)
-                def score_lat(t):
-                    st = ck.parse_ib_lat(t)
-                    run.metric("08_external_network", h, f"rdma_{i}_{'rx' if server else 'tx'}",
-                               "rdma_8b_avg_lat_us", round(st["avg_us"], 3), "us",
-                               note=f"min={st['min_us']} p99={st['p99_us']} max={st['max_us']}")
-                    return ("PASS" if st["avg_us"] <= rail.get("max_lat_us", 10) else "FAIL"), f"8B avg={st['avg_us']:.2f}μs P99={st['p99_us']:.2f}μs"
-                run.cmd(h, f"rdma_{i}_lat_{'server' if server else 'client'}.log", args, score_lat,
-                        60, optional=server, allow_skip=True)
-            run.parallel(f"rdma 网络 {i} 8B 延迟", lat_pair)
+            if kind == "rdma":
+                def lat_pair(h, i=i, rail=rail, ips=ips):
+                    idx = run.hosts.index(h)
+                    peer = idx ^ 1
+                    if peer >= len(run.hosts) or run.hosts[peer] not in run.online:
+                        return
+                    server = idx % 2 == direction
+                    port = str(18615 + i)
+                    args = ["/opt/gb300/bin/ib_read_lat", "-d", rail["device"], "-i", str(rail.get("port", 1)),
+                            "-p", port, "-s", "8", "-n", "2000", "-F"]
+                    if "use_cuda" in rail:
+                        args.extend([f"--use_cuda={rail['use_cuda']}"])
+                        if rail.get("use_cuda_dmabuf"):
+                            args.append("--use_cuda_dmabuf")
+                    if "gid_index" in rail:
+                        args.extend(["-x", str(rail["gid_index"])])
+                    if not server:
+                        args.append(ips[peer])
+                        time.sleep(2)
+                    def score_lat(t):
+                        st = ck.parse_ib_lat(t)
+                        run.metric("08_external_network", h, f"rdma_{i}_read",
+                                   "rdma_8b_avg_lat_us", round(st["avg_us"], 3), "us",
+                                   note=f"min={st['min_us']} p99={st['p99_us']} max={st['max_us']}")
+                        return ("PASS" if st["avg_us"] <= rail.get("max_lat_us", 10) else "FAIL"), f"8B avg={st['avg_us']:.2f}μs P99={st['p99_us']:.2f}μs"
+                    run.cmd(h, f"rdma_{i}_lat_{'server' if server else 'client'}.log", args,
+                            ck.collected if server else score_lat, 60)
+                run.parallel(f"rdma 网络 {i} 8B 读延迟方向 {direction}", lat_pair)
     from gb300.modules import bash
     for kind in ("rdma", "tcp"):
         group = [(i, r) for i, r in enumerate(run.site["network"]) if r["kind"] == kind]
@@ -842,7 +851,7 @@ def network(run):
                 for k, (i, rail) in enumerate(group):
                     port = str(18715 + i + 10 * direction)
                     if kind == "rdma":
-                        cmd = ["ib_write_bw", "-d", rail["device"], "-i", str(rail.get("port", 1)),
+                        cmd = ["/opt/gb300/bin/ib_write_bw", "-d", rail["device"], "-i", str(rail.get("port", 1)),
                                "-p", port, "-D", "25", "-q", "16", "--report_gbits", "-F",
                                "-s", str(rail.get("msg_size", run.site["rdma_msg_size"])),
                                f"--use_cuda={rail['use_cuda']}"]
@@ -886,16 +895,20 @@ def network(run):
 
     # Optional 72-GPU Scale-Out NCCL over external CX-8 RDMA fabric (disabling NVLink P2P/SHM/NVLS)
     if run.site.get("scaleout_nccl"):
-        from gb300.modules import mpi, _hpc_wrap
+        from gb300.modules import mpi, _hpc_wrap, score_collective
         so_args = mpi(run, "microbenchmarks/nccl_tests.sh",
                       ["--op", "allreduce", "--test-params", "-b 8M -e 2G -f 2 -g 1 -c 1"],
                       run.total_gpus, with_gpu_affinity=False)
         so_args[1:1] = [
+            "-x", "NCCL_DEBUG=INFO", "-x", "NCCL_DEBUG_SUBSYS=INIT,NET",
             "-x", "NCCL_P2P_DISABLE=1", "-x", "NCCL_SHM_DISABLE=1",
             "-x", "NCCL_NVLS_ENABLE=0", "-x", "NCCL_MNNVL_ENABLE=0", "-x", "NCCL_NET=IB",
             "-x", "NCCL_IB_HCA==" + ",".join(r["device"] for r in run.site["network"] if r["kind"] == "rdma"),
         ]
         def score_so(t):
+            status = score_collective(t, run.total_gpus, "allreduce", 2**31, run, scaleout=True)
+            if status[0] != "PASS":
+                return status
             rows = ck.nccl_table(t)
             if not rows or any(r["oop_wrong"] != 0 for r in rows):
                 return "FAIL", "跨机 CX-8 RDMA NCCL 校验失败"
@@ -905,7 +918,7 @@ def network(run):
             return "PASS", f"跨机 CX-8 RDMA AllReduce #wrong=0，峰值 {peak:.1f} GB/s"
         run.cmd(HEAD, f"net_scaleout_nccl_{run.total_gpus}_allreduce.log", _hpc_wrap(run, so_args, run.total_gpus),
                 score_so, 1800, cwd=run.hpc if os.path.isdir(run.hpc) else None,
-                optional=True, allow_skip=True)
+                allow_skip=True)
 
     def check_ib_delta(h):
         from gb300.modules import stored
