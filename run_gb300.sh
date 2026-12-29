@@ -36,6 +36,12 @@ ALL_PERF_ORDER=("00" "01" "02" "05" "06" "07" "08" "03")
 usage() {
   cat <<EOF
 用法:
+  bash run_gb300.sh --prepare             联网准备机下载、校验并生成整套离线包
+  bash run_gb300.sh --deploy              T01 检查 18 台并补装缺项
+  bash run_gb300.sh --start               T01 新建测试，整柜预检通过后运行重启前的九项
+  bash run_gb300.sh --finish [测试编号]   获批重启后在 T01 预检、执行 09、打包并校验
+
+其他用法:
   ./run_gb300.sh                          启动终端交互式菜单
   ./run_gb300.sh --check                  检测主控/托盘运行环境与离线包齐套性
   ./run_gb300.sh --check-local            仅检测当前本机环境与离线包
@@ -43,7 +49,7 @@ usage() {
   ./run_gb300.sh --unit-test              运行离线回归单元测试套件
   ./run_gb300.sh --download [ARGS...]     调用离线依赖/镜像一键下载脚本 (在有网机执行)
   ./run_gb300.sh --deploy [--check-only] [--dcgm-root]
-                                          在 T01 检查 18 台并补装缺项，可只检查或授权 T01 的 root MPI
+                                          可只检查或授权 T01 的 root MPI
   ./run_gb300.sh --all-perf               按推荐顺序运行全部功能与极限性能测试 (00,01,02,05,06,07,08,03)
   ./run_gb300.sh --full [BURNIN_SECONDS]  运行全部功能与极限性能测试 + 04 长稳压测 (默认 43200s)
   ./run_gb300.sh --run 01,02,05           按编号运行指定的一个或多个测试模块
@@ -85,6 +91,20 @@ latest_session_dir() {
   return 1
 }
 
+prepare_media() {
+  cd "$REPO_ROOT"
+  OFFLINE_BUNDLE_DIR="$REPO_ROOT/offline_bundle" bash scripts/download_offline_deps.sh --all-with-images
+  local out=gb300-test-offline.tar
+  echo "下载完成，校验通过，正在打包"
+  tar -cf "../$out" --transform='s,^,gb300-test/,' --exclude=__pycache__ \
+    --exclude=configs/hosts.txt --exclude=configs/site.json \
+    README.md run_gb300.sh configs docs gb300 scripts tests tools offline_bundle
+  cd ..
+  sha256sum "$out" > "$out.sha256"
+  echo "离线包已就绪，请将下面两个文件复制到 T01 的 /srv/gb300-media/"
+  realpath "$out" "$out.sha256"
+}
+
 pack_session() {
   local target="${1:-}"
   if [[ -z "$target" ]]; then
@@ -100,13 +120,14 @@ pack_session() {
 
   tar -czf "$out_tar.part" -C "$(dirname "$target")" "$base_name" || return 1
   mv -f -- "$out_tar.part" "$out_tar" || return 1
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${REPORT_DIR}" && sha256sum "$(basename "$out_tar")" > "$(basename "$out_tar").sha256") || return 1
-  fi
+  local pkg
+  pkg="$(basename "$out_tar")"
+  (cd "${REPORT_DIR}" && sha256sum "$pkg" > "$pkg.sha256" &&
+    sha256sum -c "$pkg.sha256" && tar -tzf "$pkg" >/dev/null) || return 1
   echo "=========================================================================="
-  echo "  已生成整柜验收一键回传交付包:"
+  echo "  压缩包校验通过，请另行核对整柜自动总评"
   echo "  压缩包 : ${out_tar}"
-  [[ -f "${out_tar}.sha256" ]] && echo "  校验值 : ${out_tar}.sha256"
+  echo "  校验值 : ${out_tar}.sha256"
   echo "  包含会话报告和分项证据。正式整柜会话另含自动回填 Excel。"
   echo "=========================================================================="
 }
@@ -173,6 +194,51 @@ run_sequence() {
     python3 -B -m gb300.report_gen "${SESSION_DIR}" || return 1
   fi
   return "$overall_rc"
+}
+
+run_stage() {
+  umask 077
+  local stage=$1 id=${2:-} preflight=preflight.json rc=0
+  local mods=("${ALL_PERF_ORDER[@]}" "04")
+  local AUTO_PACK=0 POWER_SECONDS=600 BURNIN_SECONDS=43200
+  if [[ $stage == --start ]]; then
+    id=$(date +%Y%m%d_%H%M%S)
+  else
+    [[ -n "$id" ]] || read -r -p "请输入重启前的测试编号 > " id
+    if [[ ! $id =~ ^[a-zA-Z0-9_-]+$ ]] ||
+       ! compgen -G "$REPORT_DIR/session_$id/00_env_inventory_*/run_data.json" >/dev/null ||
+       ! compgen -G "$REPORT_DIR/session_$id/04_burnin_stability_*/run_data.json" >/dev/null; then
+      echo "找不到同一轮的 00 和 04 记录，请核对测试编号和报告目录。" >&2
+      return 2
+    fi
+    preflight=preflight_after_reboot.json
+    mods=("09")
+    AUTO_PACK=1
+  fi
+  export SESSION_ID="$id" SESSION_DIR="$REPORT_DIR/session_$id"
+  echo "本次测试编号 $id"
+  mkdir -p "$LOG_BASE" || { echo "请检查 T01 日志目录权限 $LOG_BASE" >&2; return 1; }
+  [[ -w "$LOG_BASE" && -x "$LOG_BASE" ]] || { echo "T01 无法写入 $LOG_BASE" >&2; return 1; }
+  bash "$REPO_ROOT/scripts/check_env.sh" --mode cluster --json-out "$SESSION_DIR/$preflight" || {
+    echo "预检未通过，未启动测试。请按上方提示处理后重试。" >&2
+    return 1
+  }
+  run_sequence "${mods[@]}" || rc=$?
+  local report="$SESSION_DIR/GB300_NVL72_验收总结报告_$id.txt"
+  if [[ -f "$report" ]]; then
+    sed -n '/^整柜自动总评/p; /模块完成情况/,+10p' "$report"
+  fi
+  echo "本次测试编号 $id，批次返回码 $rc"
+  if (( rc == 130 )); then
+    echo "测试中断，请先确认负载已停止，检查供电、液冷和告警。" >&2
+  elif (( rc != 0 )); then
+    echo "本批次未通过，请保留编号，检查 $SESSION_DIR 下的报告和日志。" >&2
+  elif [[ $stage == --start ]]; then
+    echo "请核对九项全部 PASS。获批重启并恢复后，在 T01 执行 bash run_gb300.sh --finish $id"
+  else
+    echo "请核对整柜自动总评为 PASS、已执行 10/10，复核人工凭证后回传上面列出的两个文件。"
+  fi
+  return "$rc"
 }
 
 print_banner() {
@@ -313,6 +379,14 @@ if (( $# == 0 )); then
 fi
 
 case "$1" in
+  --prepare)
+    [[ $# == 1 ]] || { usage; exit 2; }
+    prepare_media
+    ;;
+  --start|--finish)
+    [[ $# == 1 || ( $1 == --finish && $# == 2 ) ]] || { usage; exit 2; }
+    run_stage "$@"
+    ;;
   -h|--help|help)
     usage
     exit 0

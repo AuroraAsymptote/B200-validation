@@ -90,6 +90,30 @@ exit 0
                     self.assertIn("未启动 04", report)
             self.assertEqual(bool(list(reports.glob(f"*_{stop}.tar.gz"))), rc == 1)
 
+    @unittest.skipUnless(os.name == "posix", "需要 Bash")
+    def test_operator_commands_stop_before_load_on_bad_session_or_preflight(self):
+        scripts = self.tmp / "scripts"
+        scripts.mkdir()
+        shutil.copy(specs.REPO_ROOT / "run_gb300.sh", self.tmp)
+        shutil.copy(specs.REPO_ROOT / "scripts/common.sh", scripts)
+        (scripts / "check_env.sh").write_text('echo "$@" >> checks.log\nexit 1\n')
+        env = dict(os.environ, REPORT_DIR=str(self.tmp), LOG_BASE=str(self.tmp / "logs"))
+        def call(*args):
+            return subprocess.run(["bash", "run_gb300.sh", *args], cwd=self.tmp, env=env,
+                                  capture_output=True, text=True, timeout=5)
+        self.assertEqual(call("--finish", "unknown").returncode, 2)
+        self.assertFalse((self.tmp / "checks.log").exists())
+        for module in ("00_env_inventory", "04_burnin_stability"):
+            part = self.tmp / "session_original" / (module + "_test")
+            part.mkdir(parents=True)
+            (part / "run_data.json").write_text("{}")
+        self.assertIn("预检未通过", call("--start").stderr)
+        self.assertIn("预检未通过", call("--finish", "original").stderr)
+        checks = (self.tmp / "checks.log").read_text().splitlines()
+        self.assertTrue(checks[0].endswith("/preflight.json"))
+        self.assertTrue(checks[1].endswith("/session_original/preflight_after_reboot.json"))
+        self.assertFalse(list(self.tmp.glob("session_*/batch_*")))
+
     def test_one_missing_or_duplicate_core(self):
         topology = {n: (list(range(n*72, n*72+72)), 460) for n in range(2)}
         def rows(ids, seconds):
@@ -210,6 +234,16 @@ exit 0
         doc["feeds"] = "FAULT"
         with self.assertRaises(ValueError):
             rack.validate_devices(doc, HOSTS, site)
+
+    def test_imex_legend_is_not_a_fault(self):
+        log = ("Connectivity Table Legend:\nD - Disconnected\nC - Connected - Ready for operation\n"
+               "Node #0 * 10.0.0.1 * - READY - Version: 580.00\n"
+               "Node #1 - 10.0.0.2 - READY - Version: 580.00\nDomain State: UP\n")
+        for text, expected in [(log, "PASS"), (log.replace("UP", "DEGRADED"), "FAIL"),
+                               (log.split("Domain State")[0], "INCOMPLETE"),
+                               (log.replace("READY", "NOT READY"), "FAIL"),
+                               (log.replace("10.0.0.2", "10.0.0.22"), "INCOMPLETE")]:
+            self.assertEqual(checks.imex(text, ["10.0.0.1", "10.0.0.2"])[0], expected)
 
     def test_port_evidence(self):
         data = "mlx5_0:1 | rate=800 Gb/sec | state=4: ACTIVE | link_downed=1 | fec_err=2"

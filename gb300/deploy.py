@@ -147,7 +147,7 @@ def main():
             print(f"检查完成 18/18，{count} 台需补齐，{18-count} 台已就绪。", flush=True)
             if opts.check_only:
                 return 0
-    print("整柜部署完成 18/18，请在 T01 执行整柜预检。")
+    print("整柜部署完成 18/18。请在 T01 核对现场配置，确认可以开测后执行 bash run_gb300.sh --start。")
     return 0
 
 

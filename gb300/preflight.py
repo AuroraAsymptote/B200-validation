@@ -1,6 +1,7 @@
 """Environment, cluster readiness, and offline download bundle checker."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import getpass
 import hashlib
 import http.client
 import json
@@ -65,7 +66,7 @@ for c in ib_write_bw ib_read_lat; do
   [[ "$help" == *--use_cuda_dmabuf* ]] && echo "DMABUF_$c=1"
 done
 pid=$(systemctl show nvidia-dcgm -p MainPID --value 2>/dev/null)
-if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -azq '^DCGM_MPIRUN_ALLOW_RUN_AS_ROOT=' "/proc/$pid/environ"; then
+if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -azqx 'DCGM_MPIRUN_ALLOW_RUN_AS_ROOT=1' "/proc/$pid/environ"; then
   echo DCGM_ROOT=1
 fi
 for parser in "$hpc/microbenchmarks/gemm_parse_results.sh" "$hpc/gemm_tests/gemm_parse_results.sh" "$hpc/gemm_parse_results.sh"; do
@@ -127,7 +128,7 @@ probe_image "$7" 'cd /workspace && test -x hpl-mxp.sh && test -x stream-gpu-test
     test "$(nvidia-smi --query-gpu=uuid --format=csv,noheader | wc -l)" -eq 4 &&
     (test -x microbenchmarks/gemm_parse_results.sh || test -x gemm_tests/gemm_parse_results.sh || test -x gemm_parse_results.sh)' && echo HPC_IMAGE=1
 probe_image "$8" 'python3 -B -c "import torch; assert torch.cuda.device_count() == 4 and torch.distributed.is_nccl_available() and hasattr(torch, \"_scaled_mm\")"' && echo TORCH_IMAGE=1
-if python3 -B -c 'import torch; assert torch.cuda.device_count() == 4 and torch.distributed.is_nccl_available() and hasattr(torch, "_scaled_mm")' >/dev/null 2>&1; then
+if [[ -z "$8" ]] && python3 -B -c 'import torch; assert torch.cuda.device_count() == 4 and torch.distributed.is_nccl_available() and hasattr(torch, "_scaled_mm")' >/dev/null 2>&1; then
   echo "PYTORCH=1"
 else
   echo "PYTORCH=0"
@@ -145,8 +146,8 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   echo "GPU_COUNT=$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | wc -l)"
   echo "DRIVER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)"
 fi
-if command -v dcgmi >/dev/null 2>&1; then
-  echo "DCGM_VER=$(dcgmi -v 2>/dev/null | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g')"
+if dcgm_ver=$(dcgmi -v 2>/dev/null); then
+  echo "DCGM_VER=$(tr '\n' ' ' <<< "$dcgm_ver")"
 fi
 if command -v nvcc >/dev/null 2>&1; then
   echo "NVCC_VER=$(nvcc --version 2>/dev/null | grep -Eo 'release [0-9]+\.[0-9]+' || echo ok)"
@@ -378,8 +379,7 @@ def evaluate_modules(probes, site, local=False):
     if not local and os.name == "posix":
         require("00 01 02 03 04 09", online[0].get("BOOT") == Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                 "主控必须是 T01")
-    require("00 01 02 04 09", len({"hpl-mxp.sh" in p["files"] for p in online}) == 1,
-            "各托盘应统一使用原生 HPC 或容器")
+    use_hpc_image = site["hpc_image"] or os.environ.get("GB300_HPC_IMAGE")
     for p in online:
         for tool in ("ib_write_bw", "ib_read_lat"):
             require("08 09", p.get("CUDA_" + tool) == "1", tool + " 缺少 CUDA")
@@ -399,6 +399,7 @@ def evaluate_modules(probes, site, local=False):
                 all(p["services"].get(s) == "active" for s in ("nvidia-imex", "nvidia-dcgm", "nvidia-persistenced"))
                 and "nvidia-imex-ctl" in cmds, "IMEX 通道/服务或 DCGM 服务")
         require("00 02 03 04", p.get("MULTINODE_PLUGIN") == "1", "DCGM 多节点插件")
+        require("00 01 02 03 04 09", bool(p.get("DCGM_VER", "").strip()), "dcgmi 无法连接 nv-hostengine")
         for mods, tools in (("00 01 02 03 04 09", ["dcgmi", "mpirun", "nvcc"]),
                             ("00 03 04 09", ["ipmitool", "nvme", "fio", "lsblk", "findmnt"]),
                             ("00 08 09", ["lspci", "rdma", "ip", "ibv_devinfo", "ethtool"]),
@@ -412,8 +413,8 @@ def evaluate_modules(probes, site, local=False):
         require("01 02 03 04 05 06", p.get("DMESG_READ") == "1", "dmesg 读取权限")
         hpc = {"hpl-mxp.sh", "stream-gpu-test.sh", "gemm_tests.sh", "nccl_tests.sh",
                "nvshmem_device_tests.sh", "gemm_parse_results.sh"}
-        require("00 01 02 04 09", hpc <= p["files"] or (p.get("HPC_IMAGE") == "1" and
-                "hpl-mxp.sh" not in p["files"]), "完整 HPC 套件或已验证的 ARM64 镜像")
+        require("00 01 02 04 09", p.get("HPC_IMAGE") == "1" if use_hpc_image else hpc <= p["files"],
+                "HPC ARM64 镜像不可用" if use_hpc_image else "原生 HPC 套件不完整")
         for mod, helper in (("05", "cpu_fma_fp64.c"), ("00 01 03 04", "gpu_gemm_bench.py")):
             src = REPO_ROOT/"tools"/helper
             require(mod, src.is_file() and p.get(helper) == hashlib.sha256(src.read_bytes()).hexdigest(),
@@ -448,7 +449,7 @@ def run_preflight(mode="all", bundle_dir=None, force_local=False, verify_hash=Fa
     site_path = Path(os.environ.get("ACCEPT_CONFIG", REPO_ROOT / "configs" / "site.json")).resolve()
     b_dir = Path(bundle_dir or os.environ.get("OFFLINE_BUNDLE_DIR", REPO_ROOT / "offline_bundle")).resolve()
     hpc_dir = os.environ.get("HPC_BENCH_DIR", "/opt/hpc-benchmarks")
-    ssh_user = os.environ.get("SSH_USER", "root")
+    ssh_user = os.environ.get("SSH_USER") or getpass.getuser()
 
     print("=" * 74)
     print("  NVIDIA GB300 NVL72 整柜验收环境与离线依赖齐套性预检")
@@ -562,10 +563,12 @@ def run_preflight(mode="all", bundle_dir=None, force_local=False, verify_hash=Fa
             missing_t = [t for t in key_tools if not all(t in p["cmds"] for p in online)]
             print(f"  - 已就绪命令       : {', '.join(present_t) if present_t else '无'}")
             print(f"  - 未检出命令: {', '.join(missing_t) if missing_t else '全部齐全'}")
-            hpc_files = ("hpl-mxp.sh", "gemm_tests.sh", "nccl_tests.sh", "nvshmem_device_tests.sh", "stream-gpu-test.sh")
-            present_h = [f for f in hpc_files if all(f in p["files"] for p in online)]
-            print(f"  - HPC-Benchmarks   : ({hpc_dir}) 已就绪 {len(present_h)}/{len(hpc_files)} 项"
-                  + (f" [{', '.join(present_h)}]" if present_h else "（若使用容器镜像运行可忽略）"))
+            image = site["hpc_image"] or os.environ.get("GB300_HPC_IMAGE")
+            if image:
+                count = sum(p.get("HPC_IMAGE") == "1" for p in online)
+                print(f"  - HPC-Benchmarks   : {image} 已就绪 {count}/{len(targets)} 台")
+            else:
+                print(f"  - HPC-Benchmarks   : 使用原生套件 {hpc_dir}")
 
         mod_status = evaluate_modules(probes, site, local=use_local)
         if (offline or not tools_ok or not py_ok or not all(local_bins.values()) or

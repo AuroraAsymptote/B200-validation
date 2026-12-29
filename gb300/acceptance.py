@@ -421,13 +421,13 @@ class Run:
         elif rc:
             hint = err_text.splitlines()[-1][:200] if err_text else ""
             result = ("ERROR", f"退出码 {rc} {hint}，见 {err.name}")
-            if rc == 235 and file == "dcgm.log" and re.search(r"\b\d+\.\d+", raw):
-                result = ck.evaluate(check, raw)
+            if rc == 235 and file == "dcgm.log":
+                result = ("ERROR", "dcgmi 无法连接 nv-hostengine，检查 nvidia-dcgm 服务和访问权限")
             elif rc in (226, 205) and raw and ("diag" in file or "targeted" in file):
                 diag = ck.evaluate(check, raw)
                 if diag[0] == "FAIL":
                     result = diag
-            if rc in (127, 77):
+            elif rc in (127, 77):
                 hint = err_text.splitlines()[-1][:120] if err_text else "工具不可用或当前平台不支持"
                 result = ("SKIP", hint)
             elif allow_skip and re.search(

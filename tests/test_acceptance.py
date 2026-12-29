@@ -475,7 +475,9 @@ class Rack(unittest.TestCase):
         if args[0] == "dmesg":
             return 0, "[0] booted\n"
         if args[0] == "nvidia-imex-ctl":
-            return 0, "".join(host+" READY\n" for host in HOSTS if host != self.offline)
+            nodes = "".join(f"Node #{i} - {host} - READY - Version: 580.00\n"
+                            for i, host in enumerate(HOSTS) if host != self.offline)
+            return 0, "Connectivity Table Legend:\nD - Disconnected\n" + nodes + "Domain State: UP\n"
         if args[0] == "nvbandwidth":
             return 0, matrix(args[args.index("-t")+1:], 4, 810)
         if args[0] == "dcgmi":
@@ -797,9 +799,10 @@ class Rack(unittest.TestCase):
                     return 0,"nvme0 | 32.0 GT/s PCIe | x4 | NVMe\n"
                 if "/sys/class/infiniband" in joined:
                     return 0,"mlx5_0:1 | rate=400 Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=0\n"
-                if "--correctness" in args or "--drops" in args:
-                    return 0,"".join(f"===== GPU {i} =====\n" + (
-                        "0 errors\n" if "--correctness" in args else "Mean: 48000\n") for i in range(4))
+                if "GB300_GEMM_OUT" in args:
+                    stats = "0 errors\n" if "check" in args else "Mean: 48000\n"
+                    return 0, rank_lines([h]) + "\n===== GEMM SUMMARY =====\n" + "".join(
+                        f"===== GPU {i} =====\n{stats}" for i in range(4))
                 if "tar -czf" in joined:
                     return 77,""
                 return 0,rank_lines([h]) + "rank 0 GEMM\n"
@@ -1001,6 +1004,7 @@ class Rack(unittest.TestCase):
         self.assertFalse(any("mndiag" in c for _, c in self.calls))
 
     def test_network_directions(self):
+        fec = "0"
         def reply(h, args):
             if args[0]=="bash" and "===RAIL===" in " ".join(args):
                 cmd, size = ("ib_write_bw",4) if "ib_write_bw" in " ".join(args) else ("iperf3",2)
@@ -1016,7 +1020,7 @@ class Rack(unittest.TestCase):
             if args[0]=="ping":
                 return 0,"3 packets transmitted, 3 received, 0% packet loss\n"
             if args[0]=="bash" and "/sys/class/infiniband" in " ".join(args):
-                return 0,"".join(f"mlx5_{i}:1 | rate={800 if i<4 else 200} Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err=0\n"
+                return 0,"".join(f"mlx5_{i}:1 | rate={800 if i<4 else 200} Gb/sec | state=4: ACTIVE | link_downed=0 | fec_err={fec}\n"
                                  for i in range(6))
             return 0,"data"
         self.reply = reply
@@ -1038,12 +1042,14 @@ class Rack(unittest.TestCase):
         self.assertEqual(len([m for m in run.metrics if m["name"].startswith("concurrent_")]),72)
         self.assertEqual(sum(m["name"]=="rdma_8b_avg_lat_us" for m in run.metrics), 72)
         self.assertTrue(any(m["name"]=="negotiated_rate_gbps" and m["value"]==800.0 for m in run.metrics))
+        fec = "N/A"
         run.online = HOSTS[:-1]
         self.calls.clear()
         with patch.object(subprocess,"Popen",self.fake_process), patch("gb300.extras.time.sleep"), \
                 patch.object(extras, "network_identity", identity):
             extras.network(run)
         self.assertEqual({h for h,c in self.calls if Path(c[0]).name=="ib_write_bw"}, set(HOSTS[:-2]))
+        self.assertTrue(any(r["status"] == "INCOMPLETE" and r["item"] == "net_counters_delta" for r in run.records))
         self.assertTrue(any(r["status"]=="SKIP" and HOSTS[-1] in r["detail"] for r in run.records))
 
     def test_meter_and_no_hidden_password(self):
@@ -1074,6 +1080,9 @@ class Rack(unittest.TestCase):
 
     def test_nonzero_exit_and_cancel(self):
         run = self.make()
+        run.cmd(runner.HEAD, "dcgm.log", [sys.executable, "-c", "print('DCGM 4.8.0');exit(235)"])
+        self.assertEqual(run.records[-1]["status"], "ERROR")
+        self.assertIn("nv-hostengine", run.records[-1]["detail"])
         run.cmd(runner.HEAD, "test.json", [sys.executable, "-c",
                 "import sys;print('{}');print('bad',file=sys.stderr);sys.exit(9)"])
         self.assertEqual(run.records[-1]["status"],"ERROR")

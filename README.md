@@ -1,14 +1,17 @@
 # gb300-test · GB300 NVL72 整柜验收
 
-**联网电脑下载一次 → 只在第一台托盘（T01）批量部署 18 台 → 启动整柜测试 → 重启后复验 → 回传两个文件。**
+**现场只登录第一台计算托盘（T01）。** 其他 17 台由 T01 统一部署和调度。按下面的顺序操作，详细配置和排障见[测试详细手册](docs/测试详细手册.md)。
 
-正常验收按第 1、2 节从上到下做。重启前跑 `--full`，重启后跑 `09`。第 4 节列出的测试会自动执行，无需逐项启动。配置和排障可查[测试详细手册](docs/测试详细手册.md)。
+| 在哪里 | 执行什么 | 什么时候继续 |
+|---|---|---|
+| 联网电脑 | `bash run_gb300.sh --prepare` | 看到“离线包已就绪”，把列出的两个文件带到 T01 |
+| T01 解压并填好托盘地址后 | `bash run_gb300.sh --deploy` | 看到“整柜部署完成 18/18” |
+| T01 填好现场配置、获准开测后 | `bash run_gb300.sh --start` | 00～08 全部通过，记下测试编号，再按批准的流程重启 18 台 |
+| 重启后回到 T01 | `bash run_gb300.sh --finish` | 输入原编号。复验通过后核对报告，回传结果包和校验文件 |
 
 ## 1. 提前下载和打包
 
-### 在联网电脑上解压程序
-
-用一台能上网的 Ubuntu 24.04 电脑（x86_64 或 ARM64）。新建一个空文件夹，**只放收到的那一个 ZIP**，在这个文件夹里打开 Bash，执行下面这段。
+用一台能上网的 Ubuntu 24.04 电脑（x86_64 或 ARM64）。新建一个空文件夹，只放收到的那一个 ZIP。在这个文件夹里打开 Bash，首次执行下面这段。
 
 ```bash
 sudo apt-get update &&
@@ -16,26 +19,22 @@ sudo apt-get install -y libarchive-tools ca-certificates curl python3 apt-utils 
 mkdir ~/gb300-test &&
 bsdtar -xf ./*.zip --strip-components 1 -C ~/gb300-test &&
 cd ~/gb300-test &&
-bash run_gb300.sh --list
+bash run_gb300.sh --prepare
 ```
 
-看到 00～09 共 10 项，说明程序已解压到 **`~/gb300-test/`**。不管 ZIP 最外层的文件夹叫什么，入口都是 `~/gb300-test/run_gb300.sh`。已解压好同一版程序的，直接从下一步开始。
+程序解压到 `~/gb300-test/`。脚本会下载全部镜像和软件，自动校验，再打成离线包。**看到“离线包已就绪”后，把下面两个文件复制到 T01 的 `/srv/gb300-media/`。**
 
-### 下载镜像和软件
+- `~/gb300-test-offline.tar`
+- `~/gb300-test-offline.tar.sha256`
 
-在这台电脑上执行下面的命令。如果 NGC 要求登录，先执行 `skopeo login nvcr.io`。
+已解压过同一版程序或下载中断，直接回到 `~/gb300-test/` 执行 `bash run_gb300.sh --prepare`。如果 NGC 要求登录，先执行 `skopeo login nvcr.io`。仍有报错见[下载失败或中断](docs/测试详细手册.md#下载失败或中断)。
 
-```bash
-cd ~/gb300-test &&
-bash run_gb300.sh --download --all-with-images &&
-echo "下载完成，校验通过"
-```
+**现场预装项不在下载包里。** 18 台都要提前装好 Ubuntu 24.04 ARM64（64 KiB 页）、GPU 驱动及配套 IMEX、CUDA 13 开发工具、DOCA/OFED、Docker、NVIDIA Container Toolkit、SSH 和批准的固件。版本和获取方式见[预装清单](docs/测试详细手册.md#离线依赖清单)。
 
-**看到最后一行“下载完成，校验通过”再打包。** 脚本会自动检查文件、镜像和依赖。没看到这句话，先看报错，按[下载失败或中断](docs/测试详细手册.md#下载失败或中断)处理。不用重新解压。
+<details>
+<summary>下载核对表（3 个镜像、软件和源码，脚本已自动检查）</summary>
 
-### 下载核对表
-
-下载目录是 `~/gb300-test/offline_bundle/`。上面的命令会下载表内所有文件。**备用项也要下载，无需单独运行。** 缺文件时按[手动下载与补包](docs/测试详细手册.md#手动下载与补包)处理。
+下载目录是 `~/gb300-test/offline_bundle/`。**备用项也要下载，无需单独运行。** 缺文件时按[手动下载与补包](docs/测试详细手册.md#手动下载与补包)处理。
 
 **容器镜像**　共 3 个，全部为 `linux/arm64`。
 
@@ -97,7 +96,7 @@ echo "下载完成，校验通过"
 <details>
 <summary>展开核对 28 个 Ubuntu 工具包</summary>
 
-在 `apt_arm64/` 按包名查找。例如 `fio` 对应 `fio_版本_arm64.deb`。关联依赖也在这个目录，文件总数随 Ubuntu 更新而变化。 校验输出中的 `21/21` 只统计重点包，是否齐全以整条命令最后的通过提示为准。
+在 `apt_arm64/` 按包名查找。例如 `fio` 对应 `fio_版本_arm64.deb`。关联依赖也在这个目录，文件总数随 Ubuntu 更新而变化。校验输出中的 `21/21` 只统计重点包，是否齐全以整条命令最后的通过提示为准。
 
 | 软件包名 | 类型 |
 | --- | --- |
@@ -132,146 +131,75 @@ echo "下载完成，校验通过"
 
 </details>
 
-**现场预装项不在下载包里。** 18 台都要提前装好 Ubuntu 24.04 ARM64（64 KiB 页）、GPU 驱动及配套 IMEX、CUDA 13 开发工具、DOCA/OFED、Docker、NVIDIA Container Toolkit、SSH 和批准的固件。版本和获取方式见[预装清单](docs/测试详细手册.md#离线依赖清单)。
-
-**单独复查（备用）**　完整下载已经自动校验过。若不确定是否下齐，运行下面这段，看到“离线包复核通过”即可。
-
-```bash
-cd ~/gb300-test &&
-bash run_gb300.sh --check-bundle ./offline_bundle &&
-echo "离线包复核通过"
-```
-
-### 把程序和依赖一起带到现场
-
-下载校验通过后，在联网电脑执行下面这段。它会把整个 `gb300-test/` 目录打成一个离线包。
-
-```bash
-cd ~ &&
-tar -cf gb300-test-offline.tar gb300-test &&
-sha256sum gb300-test-offline.tar > gb300-test-offline.tar.sha256 &&
-ls -lh gb300-test-offline.tar gb300-test-offline.tar.sha256
-```
-
-把 **`gb300-test-offline.tar` 和 `gb300-test-offline.tar.sha256`** 复制到第一台计算托盘（T01）的 `/srv/gb300-media/`。**只给 T01 传这一份，其他 17 台由 T01 自动分发。**
+</details>
 
 ## 2. 安装、测试和回传结果
 
 ### 第一步 在 T01 部署整柜
 
-**只登录 T01。** 先排空整柜任务。下例使用同名普通账号，要求从 T01 免密 SSH 到 18 台（含自己），已核对主机指纹，且每台都能免密执行安装所需的 `sudo` 命令。用 root 跑测试或无法批量授权时，见[部署与权限](docs/测试详细手册.md#现场安装与权限)。
+先排空整柜任务。以下命令用**同一个普通账号**操作，解压和安装需要 `sudo`。T01 要能免密 SSH 到 18 台（含自己），已核对主机指纹，每台都能用 `sudo -n` 安装。使用 root 或无法批量授权时，见[部署与权限](docs/测试详细手册.md#现场安装与权限)。
 
-首次部署，确认 T01 的 `/opt/gb300-test/` 为空或尚未创建。执行下面这段，看到 `OK` 和“解压完成”再继续。
+首次解压时，确认 `/opt/gb300-test/` 尚未创建。复制整段执行，看到“解压完成”再继续。
 
 ```bash
 cd /srv/gb300-media &&
 sha256sum -c gb300-test-offline.tar.sha256 &&
-sudo mkdir -p /opt &&
+sudo mkdir /opt/gb300-test &&
 sudo tar --no-same-owner -xf gb300-test-offline.tar -C /opt &&
-cd /opt/gb300-test &&
-test -f run_gb300.sh &&
-echo "解压完成"
-```
-
-在同一个终端准备配置文件。以下命令给当前账号开通 T01 配置和报告目录的写权限。
-
-```bash
 cd /opt/gb300-test &&
 sudo mkdir -p reports &&
 sudo chown "$(id -un)" configs reports &&
+{ test -d /var/log/gb300_acceptance || sudo install -d -m 700 -o "$(id -un)" /var/log/gb300_acceptance; } &&
 umask 077 &&
 cp -n configs/hosts.txt.example configs/hosts.txt &&
-cp -n configs/site.example.json configs/site.json
+cp -n configs/site.example.json configs/site.json &&
+echo "解压完成"
 ```
 
-打开 `configs/hosts.txt`，把示例地址全部替换成实际管理 IP。**按 T01 到 T18 的顺序，一行一个，第一行是本机。** 保存后执行下面这段。
+打开 `configs/hosts.txt`，把示例地址换成真实管理 IP。**按 T01 到 T18 的顺序，一行一个，第一行是本机。** 保存后执行下面这条命令。
 
 ```bash
-cd /opt/gb300-test
-export SSH_USER="$(id -un)"
 bash run_gb300.sh --deploy
 ```
 
-程序先检查 18 台，再补装缺少的软件、镜像和工具。**已就绪的托盘自动跳过。** 看到 **“整柜部署完成 18/18”** 再继续。若报错，按屏幕上的托盘号查看 `reports/deploy_*/` 下的日志，处理后重跑上面这段即可，无需重新解压。
+脚本先检查 18 台，只给缺软件、镜像或工具的托盘补装。**看到“整柜部署完成 18/18”再继续。** 有失败时按托盘号查看 `reports/deploy_*/` 下的日志，处理后重跑 `--deploy` 即可，不用重新解压。
 
-只想先看缺什么时，用 `bash run_gb300.sh --deploy --check-only`。正常部署已包含检查，无需单独跑。
+### 第二步 填好现场配置并开测
 
-### 第二步　在 T01 填现场配置，检查能不能开跑
-
-继续使用同一账号。测试账号要能运行 Docker、读取硬件信息和系统日志，并能写入 `/var/log/gb300_acceptance/`，详见[账号和内网](docs/测试详细手册.md#账号和内网)。
-
-打开 `configs/site.json`，按[配置示例](docs/测试详细手册.md#现场配置)填机柜和固件信息、凭证编号、盘位、网络、管理接口和仪表。需要登录仪表时先[输入账号和密码](docs/测试详细手册.md#供电液冷与告警)。
-
-预检前备好 108 个测试 IP、实时管理和仪表接口。54 块盘每块放一份[实际写满至少 4 GiB 的 `probe.bin`](docs/测试详细手册.md#盘位与测试文件)。
+- 在 T01 打开 `configs/site.json`，按[配置示例](docs/测试详细手册.md#现场配置)填机柜、固件、凭证编号、盘位、网络、管理接口和仪表。需要认证时先[输入仪表凭证](docs/测试详细手册.md#供电液冷与告警)。
+- 确认 108 个测试 IP、实时管理和仪表接口可用。54 块盘每块要有一份[实际写满至少 4 GiB 的 probe.bin](docs/测试详细手册.md#盘位与测试文件)。测试账号需要[硬件、日志和 Docker 权限](docs/测试详细手册.md#账号和内网)。
+- **预检通过后会立即加压。** 确认整柜空闲、供电和液冷正常，安排好监护。长稳需要连续满载 12 小时，全程保持终端运行。
 
 ```bash
-bash run_gb300.sh --check --mode cluster && echo "整柜预检通过"
+bash run_gb300.sh --start
 ```
 
-应看到 **18/18 台连通、10 个模块均为 `READY`、最后一行“整柜预检通过”**。有 `BLOCKED` 就按该行提示补齐，再跑这段预检。
-
-### 第三步　T01 一次跑完重启前的 9 项
-
-确认整柜空闲、供电和液冷正常，并安排好监护。在刚才的终端执行，**记下屏幕上的测试编号**，重启后要用。长稳测试需要连续满载 12 小时，请保持终端运行。
-
-```bash
-export SESSION_ID="$(date +%Y%m%d_%H%M%S)"
-echo "本次测试编号 $SESSION_ID"
-rc=0
-bash run_gb300.sh --full || rc=$?
-echo "批次返回码 $rc"
-sed -n '/模块完成情况/,+10p' "reports/session_$SESSION_ID/GB300_NVL72_验收总结报告_$SESSION_ID.txt"
-```
-
-**普通失败会继续跑。** 遇到 `[WARN]` 让队列跑完。前置条件不满足的项目记为 `SKIP`，不受影响的测试继续。例如 07 失败仍会执行 08，03 和 04 会分别检查整柜基线、仪表和联合负载条件。安全保护或人工中断会停止后续队列。
+预检出现 `BLOCKED` 时不会开测，按提示处理后重跑 `--start`。开测后遇到普通 `[WARN]` 让队列跑完。结束时屏幕会列出每项结果、测试编号和批次返回码。
 
 | 返回码 | 接下来做什么 |
 |---|---|
-| `0` | 核对 00～08 都是 `PASS`，只有 09 是 `NOT_RUN`，再安排重启。此时总评仍为 `INCOMPLETE` |
-| `1` | 在总结报告中查看失败、缺测和跳过的项目、托盘及原因。按[失败后续测](docs/测试详细手册.md#失败后续测)排查和补测，暂缓重启 |
+| `0` | 确认 00～08 都是 `PASS`，只有 09 是 `NOT_RUN`。此时总评为 `INCOMPLETE`（9/10）。**记下测试编号或复制屏幕上的复验命令**，再安排重启 |
+| `1` | 暂缓重启。查看总结报告，按[失败后续测](docs/测试详细手册.md#失败后续测)排查和补测 |
 | `130` | 立即确认负载已停，检查供电、液冷及告警。排除风险、确认获准后再继续 |
 
-保留整个 `reports/` 目录。即使批次未通过，也可能生成压缩包。先不要回传重启前的包。
+### 第三步 重启后复验，回传两个文件
 
-### 第四步　重启全部 18 台，回到 T01 做最后一项
-
-脚本不会重启机器。按获批流程完成重启，等网络、存储和 GPU 服务恢复。用原账号登录 T01，按需重新输入[仪表凭证](docs/测试详细手册.md#供电液冷与告警)。**不要再跑 `--full` 或 00**，否则要从头测。
+脚本不会自动重启。**按获批流程重启全部 18 台**，等网络、存储和 GPU 服务恢复。用原账号重新登录 T01，按需恢复[仪表凭证](docs/测试详细手册.md#供电液冷与告警)。保留整个 `reports/` 目录，不要重新跑 `--start` 或 00。
 
 ```bash
-cd /opt/gb300-test
-export SSH_USER="$(id -un)"
-read -r -p '输入重启前的测试编号，例如 20261229_083000 > ' SESSION_ID
-export SESSION_ID
-SESSION="reports/session_$SESSION_ID"
-ls "$SESSION"/00_env_inventory_*/run_data.json "$SESSION"/04_burnin_stability_*/run_data.json
+cd /opt/gb300-test &&
+bash run_gb300.sh --finish
 ```
 
-确认列出了 00 和 04 的记录。若提示找不到文件，先核对编号和目录。找到后在同一终端执行。
+按提示输入重启前的测试编号，例如 `20261229_083000`。也可以直接执行上一步打印的带编号命令，两种方式选一种。脚本自动核对原记录、预检、执行 09、生成报告、打包并校验。
 
-```bash
-bash run_gb300.sh --check --mode cluster &&
-bash run_gb300.sh 09 &&
-grep '整柜自动总评' "$SESSION/GB300_NVL72_验收总结报告_$SESSION_ID.txt"
-```
-
-### 第五步　T01 打包，回传两个文件
-
-查看“整柜自动总评”这一行。确认 **`PASS` 且已执行 `10/10` 模块**，按[结果与交付](docs/测试详细手册.md#结果与交付)核对人工凭证和报告提示后，在同一终端执行。
-
-```bash
-pkg="GB300_NVL72_交付结果包_$SESSION_ID.tar.gz"
-bash run_gb300.sh --pack "$SESSION" &&
-(cd reports && sha256sum -c "$pkg.sha256" && tar -tzf "$pkg" >/dev/null &&
-echo "校验通过，请回传以下两个文件" && realpath "$pkg" "$pkg.sha256")
-```
-
-最后会打印两个完整路径，默认都在 **`/opt/gb300-test/reports/`**。把列出的 `.tar.gz` 结果包和 `.tar.gz.sha256` 校验文件一起回传。报告、Excel 和原始日志已装在包里。
+**确认“整柜自动总评”为 `PASS`、已执行 `10/10`、批次返回码为 `0`，并看到“压缩包校验通过”。** 按[结果与交付](docs/测试详细手册.md#结果与交付)核对人工凭证和报告提示后，把打印出的 `.tar.gz` 和 `.tar.gz.sha256` 两个文件一起回传。默认都在 `/opt/gb300-test/reports/`，包内已有报告、Excel 和原始日志。
 
 ## 3. 注意事项
 
 - **留足时间。** 12 小时只算长稳，其他测试和重启另计。磁盘默认只读，只有明确授权的数据盘可以加测写入。
-- **中途停止**时先确认负载已停，保留测试编号和报错。按[故障定位](docs/测试详细手册.md#故障定位)和[失败后续测](docs/测试详细手册.md#失败后续测)处理。即使失败也可能生成压缩包，不能据此判断通过。
-- **备用命令不用跟着跑。** `--check-bundle` 只用于单独复查下载，`--run` 用于补测，`--report` 用于重新生成报告。`--all-perf` 只跑到 03，不能代替 `--full`。其他用法见[命令速查](docs/测试详细手册.md#常用命令)。
+- **中途停止**时先确认负载已停，保留测试编号和报错。按[故障定位](docs/测试详细手册.md#故障定位)处理。即使失败也可能生成压缩包，不能据此判断通过。
+- **备用命令不用跟着跑。** `--deploy --check-only` 只查缺项，`--check --mode cluster` 只预检。`--full`、`09` 和 `--pack` 是分步执行的备用入口，不要和上面的流程重复跑。详见[命令速查](docs/测试详细手册.md#常用命令)。
 
 ## 4. 测试覆盖范围
 

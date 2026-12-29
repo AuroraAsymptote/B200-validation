@@ -31,7 +31,12 @@ def memory(text, min_gib=840):
 
 
 def environment(run, recovery):
-    from gb300.modules import stored, bash
+    from gb300.modules import stored, bash, _cfg_img
+    native_hpc = []
+    if not _cfg_img(run, "hpc_image", "GB300_HPC_IMAGE"):
+        native_hpc.append(f"{run.hpc}/hpl-mxp.sh")
+        native_hpc.extend(f"{run.hpc}/microbenchmarks/{name}.sh" for name in
+                          ("gemm_tests", "nccl_tests", "nvshmem_device_tests"))
     versions = {}
     nic_signatures = {}
     fabric = {}
@@ -229,9 +234,7 @@ done
 ''', "mpirun", "dcgmi", "nvidia-smi", "nvbandwidth", "ipmitool", "nvme", "fio",
                  "iperf3", "/opt/gb300/bin/ib_write_bw", "/opt/gb300/bin/ib_read_lat", "rdma", "stress-ng", "numactl",
                  "stdbuf", "gcc", "ethtool",
-                 run.site["cutlass_bin"], run.site["stream_bin"], f"{run.hpc}/hpl-mxp.sh",
-                 *(f"{run.hpc}/microbenchmarks/{name}.sh" for name in (
-                     "gemm_tests", "nccl_tests", "nvshmem_device_tests"))), tools, optional=True)
+                 run.site["cutlass_bin"], run.site["stream_bin"], *native_hpc), tools, optional=True)
         firmwares = {row[5] for row in cards if len(row) >= 6}
         if len(firmwares) != 1 or "N/A" in firmwares:
             run.add(h, "vbios", ("FAIL", str(sorted(firmwares))))
@@ -761,7 +764,8 @@ def network(run):
         run.cmd(h, "rdma.log", ["rdma", "link", "show"], allow_skip=True)
         run.cmd(h, "ibstat.log", ["ibstat"], optional=True, allow_skip=True)
         initial = _ib_port_counters(run, h, "pre")
-        run.add(h, "link_pre", ck.ib_counters_delta(initial, initial, expected)[0])
+        # Missing error counters still make the final verdict incomplete.
+        run.add(h, "link_pre", ck.ib_counters_delta(initial, initial, expected, links_only=True)[0])
     run.parallel("网卡及链路清点", links)
     paired = []
     for left, right in zip(run.hosts[::2], run.hosts[1::2]):

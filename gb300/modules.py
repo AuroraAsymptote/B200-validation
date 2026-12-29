@@ -76,26 +76,20 @@ exit 77
 ''', timg, dimg, *base)
 
 
+def _container_mpi(run, args):
+    return ["mpirun", "--allow-run-as-root",
+            *("/workspace" if a == run.hpc else a for a in args[1:] if a != "--allow-run-as-root")]
+
+
 def _hpc_wrap(run, mpi_args, ranks):
-    """Run bare-metal MPI directly when available, or via local offline hpc_image container."""
+    """Use the selected offline image on every tray, or native MPI if none was selected."""
     himg = _cfg_img(run, "hpc_image", "GB300_HPC_IMAGE")
     if not himg:
         return mpi_args
-    c_args = ["--allow-run-as-root" if a == "mpirun" else ("/workspace" if a == run.hpc else a)
-              for a in mpi_args]
-    if c_args and c_args[0] == "--allow-run-as-root":
-        c_args = ["mpirun", "--allow-run-as-root", *[x for x in c_args[1:] if x != "--allow-run-as-root"]]
+    c_args = _container_mpi(run, mpi_args)
     multi = ranks > run.gpus_per_tray
     return bash('''
-hpc_dir=$1; himg=$2; root_dir=$3; multi=$4; imex=$5; user=$6; shift 6
-if [[ -x "$hpc_dir/hpl-mxp.sh" ]]; then
-    cd "$hpc_dir"
-    args=()
-    for a in "$@"; do
-        if [[ "$a" == /workspace ]]; then args+=("$hpc_dir"); else args+=("$a"); fi
-    done
-    exec "${args[@]}"
-fi
+himg=$1; root_dir=$2; multi=$3; imex=$4; user=$5; shift 5
 command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1 || exit 77
 ib_arg=()
 [[ -d /dev/infiniband ]] && ib_arg=(--device=/dev/infiniband)
@@ -135,9 +129,9 @@ else
         if [[ "$1" == "--hostfile" ]]; then shift 2; else clean+=("$1"); shift; fi
     done
     exec docker run --pull=never --rm --gpus all --net=host --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
-        "${ib_arg[@]}" -v "$root_dir:$root_dir" -w /workspace "$himg" "${clean[@]}"
+        "${ib_arg[@]}" -w /workspace "$himg" "${clean[@]}"
 fi
-''', run.hpc, himg, str(run.root), "1" if multi else "0", str(run.site["imex_channel"]), run.user, *c_args)
+''', himg, str(run.root), "1" if multi else "0", str(run.site["imex_channel"]), run.user, *c_args)
 
 
 def group_ready(run, item, hosts=None, reason=""):
@@ -486,10 +480,11 @@ def burnin_verify(run):
 def debug(run, h):
     run.cmd(h, "nvdebug_final.tar.gz", bash('''
 command -v "$1" >/dev/null || exit 77
-mkdir -p -- "$2"
-"$1" collect --local --dut-name "$(hostname)" -o "$2" >&2
-tar -czf - -C "$2" .
-''', os.environ["NVDEBUG_BIN"], str(run.root / "nvdebug_final")), check_tar, 3600,
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+"$1" collect --local --dut-name "$(hostname)" -o "$tmp" >&2
+tar -czf - -C "$tmp" .
+''', os.environ["NVDEBUG_BIN"]), check_tar, 3600,
             binary=True, optional=True)
 
 
@@ -658,45 +653,48 @@ def launch_check(run):
 def gemm(run, h, mode, values):
     g_cnt = run.gpus_per_tray
     file = f"gpu_gemm_{mode}"
-    path = f"{run.root}/{file}"
     himg = _cfg_img(run, "hpc_image", "GB300_HPC_IMAGE")
     args = mpi(run, "microbenchmarks/gemm_tests.sh",
                ["--params", f"--type=fp64emu2 --mode={mode} --iter=128 --verbose"], ranks=g_cnt)
+    args[1:1] = ["-x", "GB300_GEMM_OUT"]
     wrapper = args.index("./microbenchmarks/gemm_tests.sh")
-    args[wrapper:wrapper] = bash('''
-out=$1
-shift
-exec "$@" > "$out.$OMPI_COMM_WORLD_LOCAL_RANK"
-''', path)
-    raw = run.cmd(h, file+".log", bash('''
-out=$1; hpc_dir=$2; n_gpu=$3; himg=$4; shift 4
-mkdir -p -- "$(dirname "$out")"
+    args[wrapper:wrapper] = bash('exec "$@" > "$GB300_GEMM_OUT.$OMPI_COMM_WORLD_LOCAL_RANK"')
+    # Launch and parse in one session. Only T01 writes the permanent logs.
+    command = bash(r'''
+cd "$1"
+n_gpu=$2; mode=$3; shift 3
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export GB300_GEMM_OUT="$tmp/result"
 rc=0
-if [[ -x "$hpc_dir/microbenchmarks/gemm_tests.sh" ]]; then
-    cd "$hpc_dir"
-    "$@" || rc=$?
-elif [[ -n "$himg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1; then
-    c_args=()
-    for a in "$@"; do
-        [[ "$a" == "$hpc_dir" ]] && c_args+=("/workspace") || c_args+=("$a")
-    done
-    if [[ "${c_args[0]}" == "mpirun" && "${c_args[1]}" != "--allow-run-as-root" ]]; then
-        c_args=("mpirun" "--allow-run-as-root" "${c_args[@]:1}")
-    fi
-    docker run --pull=never --rm --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
-        -v "$(dirname "$out"):$(dirname "$out")" -w /workspace "$himg" "${c_args[@]}" || rc=$?
-else
-    exit 77
-fi
+"$@" || rc=$?
 for ((g=0; g<n_gpu; g++)); do
     echo "===== GPU $g ====="
-    if [[ -s "$out.$g" ]]; then cat "$out.$g"; else rc=1; fi
+    if [[ -s "$tmp/result.$g" ]]; then cat "$tmp/result.$g"; else rc=1; fi
 done
-exit "$rc"
-''', path, run.hpc, str(g_cnt), himg, *args), limit=1800, allow_skip=True)
-    if not raw:
-        return
-    def summary(t):
+(( rc == 0 )) || exit "$rc"
+options=(--stats --drops)
+if [[ $mode == check ]]; then options=(--correctness); fi
+for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_results.sh ./gemm_parse_results.sh; do
+    [[ -x $parser ]] || continue
+    printf '\n===== GEMM SUMMARY =====\n'
+    for ((g=0; g<n_gpu; g++)); do
+        echo "===== GPU $g ====="
+        "$parser" "${options[@]}" "$tmp/result.$g"
+    done
+    exit 0
+done
+exit 127
+''', "/workspace" if himg else run.hpc, str(g_cnt), mode, *(_container_mpi(run, args) if himg else args))
+    if himg:
+        command = ["docker", "run", "--pull=never", "--rm", "--gpus", "all", "--ipc=host",
+                   "--ulimit", "memlock=-1", "--ulimit", "stack=67108864", "-w", "/workspace", himg, *command]
+
+    def summary(output):
+        raw, separator, t = output.partition("\n===== GEMM SUMMARY =====\n")
+        if not separator:
+            return "INCOMPLETE", "缺少逐卡 GEMM 摘要"
+        (run.folder(h)/(file+"_summary.log")).write_text(t, encoding="utf-8")
         rank_proof(raw, run, g_cnt, h)
         if re.search(r"\b(failed|incorrect|mismatch|not passed)\b|(?:errors?|drops?)\s*[:=]\s*[1-9]|\b[1-9]\d* errors?\b",
                      t+"\n"+raw, re.I):
@@ -745,39 +743,8 @@ exit "$rc"
         if steady_drop_gpus:
             return "FAIL", f"GEMM 稳态掉速 {', '.join(steady_drop_gpus)}"
         return "PASS", f"{g_cnt} 卡 GEMM 结果见摘要"
-    run.cmd(h, file+"_summary.log", bash('''
-hpc_dir=$1; out=$2; n_gpu=$3; himg=$4; shift 4
-if [[ -d "$hpc_dir" ]]; then
-    cd "$hpc_dir"
-    for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_results.sh ./gemm_parse_results.sh; do
-        if [[ -x $parser ]]; then
-            for ((g=0; g<n_gpu; g++)); do
-                echo "===== GPU $g ====="
-                "$parser" "$@" "$out.$g"
-            done
-            exit 0
-        fi
-    done
-fi
-if [[ -n "$himg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$himg" >/dev/null 2>&1; then
-    exec docker run --pull=never --rm -v "$(dirname "$out"):$(dirname "$out"):ro" -w /workspace "$himg" bash -c '
-        set -e
-        out=$1; n_gpu=$2; shift 2
-        for parser in ./microbenchmarks/gemm_parse_results.sh ./gemm_tests/gemm_parse_results.sh ./gemm_parse_results.sh; do
-            if [[ -x $parser ]]; then
-                for ((g=0; g<n_gpu; g++)); do
-                    echo "===== GPU $g ====="
-                    "$parser" "$@" "$out.$g"
-                done
-                exit 0
-            fi
-        done
-        exit 127
-    ' _ "$out" "$n_gpu" "$@"
-fi
-exit 127
-''', run.hpc, path, str(g_cnt), himg,
-            *(["--correctness"] if mode == "check" else ["--stats", "--drops"])), summary)
+
+    run.cmd(h, file+".log", command, summary, limit=1800, allow_skip=True)
 
 
 def spread(run, label, values, count, median_ratio=None):
@@ -953,7 +920,7 @@ fi
             return "PASS", f"GPU STREAM Triad min={min(vals):.3f} max={max(vals):.3f} TB/s"
         run.cmd(h, "HBM_stream_gpu.log", bash('''
 hpc_dir=$1; n_gpu=$2; himg=$3
-if [[ -x "$hpc_dir/stream-gpu-test.sh" ]]; then
+if [[ -z "$himg" && -x "$hpc_dir/stream-gpu-test.sh" ]]; then
     for ((g=0; g<n_gpu; g++)); do
         id=$(nvidia-smi -i "$g" --query-gpu=uuid --format=csv,noheader)
         echo "===== GPU $g $id ====="

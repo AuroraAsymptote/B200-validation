@@ -19,7 +19,7 @@ if [[ -z "${ACCEPT_CONFIG:-}" ]]; then
   fi
 fi
 
-export SSH_USER="${SSH_USER:-root}"
+export SSH_USER="${SSH_USER:-$(id -un)}"
 export HPC_BENCH_DIR="${HPC_BENCH_DIR:-/opt/hpc-benchmarks}"
 export NVDEBUG_BIN="${NVDEBUG_BIN:-nvdebug}"
 export LOG_BASE="${LOG_BASE:-/var/log/gb300_acceptance}"
@@ -45,7 +45,7 @@ _has_local_img() {
 }
 
 detect_local_images() {
-  if [[ -z "${GB300_HPC_IMAGE:-}" ]] && [[ ! -x "${HPC_BENCH_DIR}/hpl-mxp.sh" ]]; then
+  if [[ -z "${GB300_HPC_IMAGE:-}" ]]; then
     for _cand in "${HPC_IMAGE:-}" "nvcr.io/nvidia/hpc-benchmarks:26.11" "nvcr.io/nvidia/hpc-benchmarks:26.02.01"; do
       if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
         export GB300_HPC_IMAGE="$_cand"
@@ -54,7 +54,7 @@ detect_local_images() {
     done
   fi
 
-  if [[ -z "${GB300_PYTORCH_IMAGE:-}" ]] && ! python3 -c "import torch; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+  if [[ -z "${GB300_PYTORCH_IMAGE:-}" ]]; then
     for _cand in "${PYTORCH_IMAGE:-}" "nvcr.io/nvidia/pytorch:26.12-py3" "nvcr.io/nvidia/pytorch:26.11-py3"; do
       if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
         export GB300_PYTORCH_IMAGE="$_cand"

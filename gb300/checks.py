@@ -25,7 +25,7 @@ def nvswitch_health(text):
     return "PASS", "NVSwitch 系统健康检查正常"
 
 
-def ib_counters_delta(before, after, expected=None):
+def ib_counters_delta(before, after, expected=None, *, links_only=False):
     """Compare pre/post InfiniBand/RoCE port counters (rate, link_downed, fec_err)."""
     def parse(text):
         ports = {}
@@ -66,6 +66,8 @@ def ib_counters_delta(before, after, expected=None):
             elif (not re.search(r"\bACTIVE\b", sample["state"], re.I)
                   or (expected and sample["rate_gbps"] != expected[pid])):
                 issues.append(f"{pid} {sample['state']} {sample['rate_gbps']}Gb/s")
+        if links_only:
+            continue
         for key in ("link_downed", "fec_err"):
             a, b = old[key], cur[key]
             if a is None or b is None or b < a:
@@ -79,6 +81,8 @@ def ib_counters_delta(before, after, expected=None):
         return ("FAIL", "链路异常 " + ", ".join(issues)), metrics
     if missing:
         return ("INCOMPLETE", "端口/计数器缺失或回退 " + ", ".join(missing)), metrics
+    if links_only:
+        return ("PASS", f"{len(expected or pre_p)} 端口状态与协商速率正常"), metrics
     return ("PASS", f"{len(metrics)} 端口无掉链增量"), metrics
 
 
@@ -457,15 +461,21 @@ def ras_errors(before, after):
 
 
 def imex(text, hosts):
-    ready = [s for s in text.splitlines() if re.search(r"\bREADY\b", s, re.I)
-             and not re.search(r"\bnot\s+ready\b", s, re.I)]
-    known = {h for h in hosts if any(re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w.-])", s)
-                                      for s in ready)}
-    if re.search(r"NOT[_ ]READY|DISCONNECTED|FAILED|DOWN\b", text, re.I):
-        return "FAIL", "IMEX 节点未就绪"
-    if len(known) != len(hosts):
-        return "INCOMPLETE", f"匹配 READY {len(known)}/{len(hosts)}，检查 IMEX 名称、地址及输出格式"
-    return "PASS", f"{len(known)} READY"
+    # The connectivity legend lists failure states even on a healthy domain.
+    domains = re.findall(r"(?im)^\s*Domain State\s*:\s*(\S+)", text)
+    if not domains:
+        return "INCOMPLETE", "缺少 IMEX 域状态"
+    if any(state.upper() != "UP" for state in domains):
+        return "FAIL", f"IMEX 域状态异常 {domains}"
+    nodes = [s for s in text.splitlines() if re.match(r"^\s*Node\s+#\d+\b", s, re.I)]
+    for host in hosts:
+        pattern = r"(?<![\w.-])" + re.escape(host) + r"(?![\w.-])"
+        rows = [line for line in nodes if re.search(pattern, line, re.I)]
+        if len(rows) != 1:
+            return "INCOMPLETE", f"IMEX {host} 节点记录缺失或重复"
+        if not re.search(r"-\s*\*?READY\*?(?:\s|$)", rows[0], re.I):
+            return "FAIL", f"IMEX 节点未就绪 {rows[0].strip()}"
+    return "PASS", f"{len(hosts)} READY"
 
 
 def link_lines(text):
