@@ -88,10 +88,11 @@ def hardware_coverage(runs):
     return rows
 
 
-def generate_session_report(session_dir: Path):
+def generate_session_report(session_dir: Path, *, runs_by_mod=None):
     """Generate deterministic Markdown & plain-text acceptance summary reports."""
     session_dir = Path(session_dir).resolve()
-    runs_by_mod = excel_report.collect_session_runs(session_dir)
+    if runs_by_mod is None:
+        runs_by_mod = excel_report.collect_session_runs(session_dir)
     if not runs_by_mod:
         return None, None
 
@@ -142,8 +143,7 @@ def generate_session_report(session_dir: Path):
         statuses.append("INCOMPLETE")
     if unrun_mods or mandatory_skips or any(not r.get("optional") for r in incompletes) or not rack:
         statuses.append("INCOMPLETE")
-    if any(r["status"] == "FAIL" for r in failures):
-        statuses.append("FAIL")
+    statuses.extend(r["status"] for r in failures if not r.get("optional") or r["status"] == "FAIL")
     overall_status = ck.worst(statuses)
 
     # Build Theoretical vs Measured Comparison Rows
@@ -466,6 +466,14 @@ def generate_session_report(session_dir: Path):
     return md_dest, txt_dest
 
 
+def generate_outputs(session_dir):
+    # Read each selected archive once and use the same verdicts in all three formats.
+    runs = excel_report.collect_session_runs(session_dir)
+    xlsx = excel_report.generate_session_excel(session_dir, runs_by_mod=runs)
+    md, txt = generate_session_report(session_dir, runs_by_mod=runs)
+    return xlsx, md, txt
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="生成 GB300 NVL72 会话验收总结报告与自动回填 Excel 表")
     parser.add_argument("session_dir", nargs="?", default="",
@@ -483,8 +491,7 @@ def main(argv=None):
             return 1
         target = sessions[-1]
 
-    xlsx = excel_report.generate_session_excel(target)
-    md, txt = generate_session_report(target)
+    xlsx, md, txt = generate_outputs(target)
     if not md:
         print(f"目录 {target} 中尚无有效测试数据", file=sys.stderr)
         return 1

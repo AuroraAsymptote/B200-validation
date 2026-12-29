@@ -11,10 +11,12 @@ import json
 from pathlib import Path
 import re
 import statistics
+import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
-from gb300 import specs
+from gb300 import checks, specs
 
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -41,15 +43,41 @@ def _split_ref(ref: str):
     return m[1].upper(), int(m[2])
 
 
-def collect_session_runs(session_dir: Path):
-    """Return `{module_code: latest_summary_dict}` across run subfolders in `session_dir`."""
-    runs_by_mod = {}
+def _archive_issue(path, mod, doc):
+    """Check the selected run's evidence without extracting logs to disk."""
+    # A stopped rerun can leave its directory behind before run_data.json is written.
+    prefix = specs.module_dir_prefix(mod) + "_"
+    for attempt in path.parent.parent.glob(prefix + "*"):
+        if (attempt.name > path.parent.name and re.fullmatch(r"\d{8}_\d{6}(_\d{6})?", attempt.name[len(prefix):])
+                and attempt.is_dir() and not (attempt / "run_data.json").is_file()):
+            return f"后续运行 {attempt.name} 缺少 run_data.json"
+    name = doc.get("run")
+    if len(doc.get("trays", {})) != 18:
+        return "整柜验收需要 18 台计算托盘的日志"
+    required = {f"{name}/trays/{h}_{mod}.tar.gz" for h in doc["trays"]}
+    required.add(f"{name}/mut_headnode/events.jsonl")
+    summary = None
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            for member in archive:
+                if member.isfile() and member.size:
+                    required.discard(member.name)
+                    if member.name == f"{name}/summary.json":
+                        summary = json.load(archive.extractfile(member))
+    except (OSError, EOFError, tarfile.TarError, zlib.error, ValueError) as exc:
+        return f"原始日志包缺失或不可读 {path.name} ({exc})"
+    if required:
+        return f"{path.name} 缺少 {len(required)} 份主控或托盘日志，包括 {min(required)}"
+    if summary != doc:
+        return f"{path.name} 内的 summary.json 与本轮 run_data.json 不一致"
+
+
+def collect_session_runs(session_dir: Path, *, check_baseline_only=False):
+    """Select by recorded run times. Copying or unpacking can change file mtimes."""
     if not session_dir.is_dir():
-        return runs_by_mod
-    candidates = sorted(
-        list(session_dir.glob("*/run_data.json")) + list(session_dir.glob("gb300_*.json")),
-        key=lambda p: (p.stat().st_mtime_ns, str(p)),
-    )
+        return {}
+    candidates = list(session_dir.glob("*/run_data.json")) + list(session_dir.glob("gb300_*.json"))
+    selected = {}
     identity = None
     for p in candidates:
         try:
@@ -69,8 +97,13 @@ def collect_session_runs(session_dir: Path):
             if identity is not None and identity != current:
                 raise ValueError("同一会话不允许混用不同机柜、验证范围或托盘顺序")
             identity = current
-            doc["_source_dir"] = str(p.parent.name)
-            runs_by_mod[mod] = doc
+            # Timestamps are UTC ISO strings. Never prefer a PASS on an ambiguous tie.
+            order = (doc.get("started") or doc.get("finished", ""), doc.get("finished", ""),
+                     doc.get("status") != "PASS", doc.get("run", p.parent.name))
+            if mod not in selected or order > selected[mod][0]:
+                selected[mod] = order, p, doc
+    # The workbook also uses the last measurement when modules share a metric.
+    runs_by_mod = {m: selected[m][2] for m in sorted(selected, key=lambda k: selected[k][0])}
     baseline = runs_by_mod.get("00_env")
     if baseline:
         for key, data in list(runs_by_mod.items()):
@@ -83,6 +116,17 @@ def collect_session_runs(session_dir: Path):
         burn, recovery = runs_by_mod.get("04_burnin_12h"), runs_by_mod.get("09_recovery")
         if recovery and burn and recovery["started"] < burn["finished"]:
             del runs_by_mod["09_recovery"]
+    for mod, doc in runs_by_mod.items():
+        path = selected[mod][1]
+        if doc.get("scope") == "rack" and (not check_baseline_only or mod == "00_env"):
+            issue = _archive_issue(path.with_name("raw_logs_archive.tar.gz"), mod, doc)
+            if issue:
+                doc["status"] = checks.worst((doc.get("status"), "INCOMPLETE"))
+                doc.setdefault("results", []).append(dict(host="mut_headnode", item="raw_logs_archive.tar.gz",
+                                                          status="INCOMPLETE", detail=issue, optional=False))
+                counts = doc.setdefault("counts", {})
+                counts["INCOMPLETE"] = counts.get("INCOMPLETE", 0) + 1
+        doc["_source_dir"] = path.parent.name
     return runs_by_mod
 
 
@@ -780,12 +824,13 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
     return plan, highlights
 
 
-def generate_session_excel(session_dir: Path, template_path: Path = None, out_path: Path = None):
+def generate_session_excel(session_dir: Path, template_path: Path = None, out_path: Path = None, *, runs_by_mod=None):
     """Fill and highlight the Feishu `.xlsx` checklist for `session_dir`. Returns written Path."""
     tpl = Path(template_path or TEMPLATE_DEFAULT)
     if not tpl.is_file():
         return None
-    runs_by_mod = collect_session_runs(session_dir)
+    if runs_by_mod is None:
+        runs_by_mod = collect_session_runs(session_dir)
     if not runs_by_mod or any(d.get("scope") != "rack" for d in runs_by_mod.values()):
         return None
     spec_doc = specs.load_specs()

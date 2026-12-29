@@ -11,6 +11,7 @@ import tarfile
 import hashlib
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -34,11 +35,14 @@ def mn_report(test="mnubergemm"):
     nodes = []
     results = []
     for i, h in enumerate(HOSTS):
-        gpu = [dict(entity_group="GPU", entity_id=g) for g in range(4)]
-        nodes.append(dict(host_id=i, hostname=h, entities=gpu))
+        gpu = [dict(entity_group_id=1, entity_group="GPU", entity_id=g) for g in range(4)]
+        nodes.append(dict(host_id=i, hostname=h, num_entities=4, entities=gpu,
+                          dcgm_version="4.8.0", driver_version="580.1"))
         results.extend(dict(r, host_id=i, status="Pass") for r in gpu)
     suite = dict(name=test, results=results, status="Pass", test_summary={"status": "Pass"})
-    return dict(metadata={"num_hosts": 18}, hosts=nodes, test_categories=[{"tests": [suite]}])
+    return {"DCGM Diagnostic": "DCGM Multi-Node Diagnostic",
+            "metadata": {"num_hosts": len(nodes), "num_entities": len(results)}, "hosts": nodes,
+            "test_categories": [{"name": "Multi-Node Tests", "tests": [suite]}]}
 
 
 def matrix(names, n, value):
@@ -164,7 +168,25 @@ class Checks(unittest.TestCase):
         def result():
             return ck.dcgm(json.dumps(doc), "mnubergemm", HOSTS)[0]
         self.assertEqual(result(), "PASS")
+        for name in ("mnnvbandwidth", "nvloom", "mnubergemm"):
+            report = mn_report(name)
+            self.assertEqual(ck.dcgm(json.dumps(report), name, HOSTS)[0], "PASS")
+            del report["DCGM Diagnostic"]
+            self.assertEqual(ck.dcgm(json.dumps(report), name, HOSTS)[0], "PASS")
+            wrapped = {"DCGM Diagnostic": report}
+            self.assertEqual(ck.dcgm(json.dumps(wrapped), name, HOSTS)[0], "PASS")
+        doc["global_errors"] = [{"warning": "MPI failed"}]
+        self.assertEqual(result(), "FAIL")
+        del doc["global_errors"]
+        self.assertEqual(ck.dcgm(json.dumps({"DCGM Diagnostic": "DCGM Multi-Node Diagnostic",
+                                            "runtime_error": "timeout"}), "mnubergemm", HOSTS)[0], "ERROR")
         test = doc["test_categories"][0]["tests"][0]
+        test["status"] = "Fail"
+        self.assertEqual(result(), "FAIL")
+        test["status"] = "Pass"
+        missing = test["results"].pop()
+        self.assertEqual(result(), "INCOMPLETE")
+        test["results"].insert(0, missing)
         for status, want in [("Fail","FAIL"), ("Skip","SKIP"), ("Not Run","SKIP"),
                              ("Warn","INCOMPLETE"), ("unrecognized","INCOMPLETE")]:
             test["results"][17]["status"] = status
@@ -182,7 +204,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(ck.dcgm(json.dumps(doc), "4")[0], "INCOMPLETE")
         doc["test_categories"][0]["tests"][0]["results"].pop()
         self.assertEqual(ck.dcgm(json.dumps(doc), "1")[0], "INCOMPLETE")
-        # DCGM 4.8 wraps results under top-level "DCGM Diagnostic"
+        # The single-node diagnostic may use an object wrapper.
         wrapped = {"DCGM Diagnostic": {"test_categories": [{"tests": [
             {"name": "software", "test_summary": {"status": "Pass"},
              "results": [{"entity_group": "GPU", "entity_group_id": 1, "entity_id": i, "status": "Pass"}
@@ -522,8 +544,92 @@ class Rack(unittest.TestCase):
         self.assertIn("重点关注与优先处置事项", md_content)
         self.assertIn("GB300 理论峰值", md_content)
 
+    def test_report_uses_latest_measurement_and_requires_its_archive(self):
+        # Make a complete, initially passing session with the real archive writer.
+        coverage = {
+            "01_gpu": [("GPU", 4, "bf16_median_tflops fp8_median_tflops fp4_median_tflops "
+                        "hbm_stream_triad_tbs hbm_copy_sm_gbs c2c_h2d_gbs c2c_d2h_gbs")],
+            "04_burnin_12h": [("GPU", 4, "burnin_power_avg_w")],
+            "05_cpu": [("CPU", 2, "single_core_fp64_fma_gops"), ("core", 144, "core_fp64_fma_gops")],
+            "06_memory": [("CPU", 2, "local_triad_gbs remote_triad_gbs")],
+            "07_storage": [("disk", 3, "fio_read_gbs fio_randread_iops")],
+            "08_network": [("port", 6, "negotiated_rate_gbps fec_err_delta link_downed_delta")],
+        }
+
+        def measure(mod, status="PASS"):
+            run = self.make(mod)
+            run.online = HOSTS
+            run.add(runner.HEAD, "rack", (status, "fixture"))
+            for h in HOSTS:
+                run.add(h, "tray", ("PASS", "fixture"))
+                for prefix, n, keys in coverage.get(mod, []):
+                    for i in range(n):
+                        for key in keys.split():
+                            run.metric("test", h, f"{prefix}{i}", key, 1000)
+            with patch.object(report_gen, "generate_outputs", return_value=(None, None, None)):
+                self.assertEqual(run.archive(), int(status != "PASS"))
+            return run
+
+        with patch.object(runner, "stamp", return_value="2026-01-01T00:00:00+00:00"):
+            runs = {mod: measure(mod) for mod in runner.MODULES}
+        old = runs["02_comm_nvlink"]
+
+        def check_reports(status):
+            book, md, txt = report_gen.generate_outputs(old.session_dir)
+            self.assertIn(f"**整柜自动检查总评**：**`{status}`**", md.read_text(encoding="utf-8"))
+            self.assertIn(f"整柜自动总评     : {status} ", txt.read_text(encoding="utf-8"))
+            with zipfile.ZipFile(book) as zf:
+                self.assertTrue(any(f"02_comm_nvlink:{status}".encode() in zf.read(name)
+                                    for name in zf.namelist() if name.startswith("xl/worksheets/sheet")))
+            return txt.read_text(encoding="utf-8")
+
+        check_reports("PASS")
+        archive = old.module_report / "raw_logs_archive.tar.gz"
+        original = archive.read_bytes()
+        archive.unlink()
+        self.assertIn("raw_logs_archive.tar.gz", check_reports("INCOMPLETE"))
+        for bad in (b"", original[:200], (runs["01_gpu"].module_report / archive.name).read_bytes()):
+            archive.write_bytes(bad)
+            self.assertEqual(excel_report.collect_session_runs(old.session_dir)[old.module]["status"], "INCOMPLETE")
+        archive.write_bytes(original)
+        with patch.object(runner, "stamp", return_value="2026-01-01T01:00:00+00:00"):
+            new = measure(old.module, "FAIL")
+        # A copy/restore gave the old success a newer mtime than the failed rerun.
+        os.utime(new.module_report / "run_data.json", (1, 1))
+        self.assertIn(new.name, check_reports("FAIL"))
+        (new.module_report / archive.name).unlink()
+        self.assertIn(new.name, check_reports("FAIL"))
+        with patch.object(runner, "stamp", return_value="2026-01-01T02:00:00+00:00"):
+            fixed = measure(old.module)
+        self.assertIn(fixed.name, check_reports("PASS"))
+        (old.session_dir / "02_nvlink_collective_20990101_000000").mkdir()
+        self.assertIn("run_data.json", check_reports("INCOMPLETE"))
+
+    def test_baseline_requires_each_tray_and_matching_summary(self):
+        run = self.make("00_env")
+        run.online = HOSTS
+        for h in HOSTS:
+            run.add(h, "inventory", ("PASS", "fixture"))
+        self.assertEqual(run.archive(), 0)
+        archive = run.module_report / "raw_logs_archive.tar.gz"
+        original = archive.read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(original)) as src, tarfile.open(archive, "w:gz") as dest:
+            for member in src:
+                if f"/trays/{HOSTS[-1]}_" not in member.name:
+                    dest.addfile(member, src.extractfile(member) if member.isfile() else None)
+        baseline = self.make("09_recovery").baseline
+        self.assertEqual(baseline["status"], "INCOMPLETE")
+        self.assertIn(HOSTS[-1], baseline["results"][-1]["detail"])
+        archive.write_bytes(original)
+        data = run.module_report / "run_data.json"
+        doc = json.loads(data.read_text(encoding="utf-8"))
+        doc["finished"] = "different run"
+        data.write_text(json.dumps(doc), encoding="utf-8")
+        baseline = self.make("03_power").baseline
+        self.assertEqual(baseline["status"], "INCOMPLETE")
+        self.assertIn("summary.json", baseline["results"][-1]["detail"])
+
     def test_excel_highlight_and_report_deviations(self):
-        import zipfile, xml.etree.ElementTree as ET
         run = self.make("01_gpu")
         # Simulate one slow GPU (900 TFLOP/s BF16 vs 1650 TFLOP/s peers -> < 1250 & < 0.95x median)
         for idx, h in enumerate(HOSTS[:2]):
@@ -807,6 +913,8 @@ class Rack(unittest.TestCase):
         bad_env = self.make("00_env")
         self.assertEqual(self.execute(bad_env), 1)
         self.assertTrue(any(r["item"]=="fabric_domain" and r["status"]=="FAIL" for r in bad_env.records))
+        os.utime(bad_env.module_report / "run_data.json", (1, 1))
+        self.assertEqual(self.make("09_recovery").baseline["run"], bad_env.name)
 
     def test_power_and_burnin_dry_run(self):
         original = self.reply

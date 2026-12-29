@@ -303,17 +303,13 @@ done
         if run.status() == "PASS":
             modules.launch_check(run)
     if recovery:
+        baseline = run.baseline
+        if not baseline:
+            run.add(HEAD, "baseline", ("INCOMPLETE", "先运行 00 保存重启前基线"))
+            return
         prior = run.site["baseline"]
-        if not prior:
-            candidates = list(run.session_dir.glob("00_env*/run_data.json"))
-            choices = sorted({p.resolve() for p in candidates if p.is_file()},
-                             key=lambda p: (p.stat().st_mtime_ns, str(p)))
-            if not choices:
-                run.add(HEAD, "baseline", ("INCOMPLETE", "先运行 00 保存重启前基线"))
-                return
-            prior = choices[-1]
-        baseline = json.loads(Path(prior).read_text(encoding="utf-8"))
-        if baseline.get("run") != run.baseline.get("run") or baseline.get("session_id") != run.session_id:
+        selected = run.session_dir / baseline["_source_dir"] / "run_data.json"
+        if (prior and Path(prior).resolve() != selected.resolve()) or baseline.get("session_id") != run.session_id:
             run.add(HEAD, "baseline", ("INCOMPLETE", "恢复必须使用本会话最后一次 00 基线"))
             return
         if set(baseline["snapshot"]) != set(run.hosts):

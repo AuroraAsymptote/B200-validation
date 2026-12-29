@@ -499,8 +499,7 @@ def meter_requirements(site):
 def stress(run, is_power):
     from gb300 import disks
     missing = meter_requirements(run.site)
-    from gb300.excel_report import collect_session_runs
-    before = collect_session_runs(run.session_dir).get("00_env", {})
+    before = run.baseline
     from gb300.modules import stored
     if (before.get("status") != "PASS" or before.get("scope") != "rack"
             or before["site"].get("rack_id") != run.site["rack_id"] or not run.site["rack_id"]

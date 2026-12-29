@@ -301,7 +301,7 @@ class Run:
 
     def prepare(self):
         from gb300.excel_report import collect_session_runs
-        existing = collect_session_runs(self.session_dir)
+        existing = collect_session_runs(self.session_dir, check_baseline_only=True)
         self.baseline = existing.get("00_env", {})
         for prior in existing.values():
             if (prior.get("scope") != "rack"
@@ -512,11 +512,10 @@ class Run:
                 inv_md = inventory_doc.build_inventory_dossier(self)
                 if inv_md:
                     extra_outputs.append(f"清册 {inv_md}")
-            from gb300 import excel_report, report_gen
-            xlsx_path = excel_report.generate_session_excel(self.session_dir)
+            from gb300 import report_gen
+            xlsx_path, md_path, txt_path = report_gen.generate_outputs(self.session_dir)
             if xlsx_path:
                 extra_outputs.append(f"表格 {xlsx_path}")
-            md_path, txt_path = report_gen.generate_session_report(self.session_dir)
             if md_path:
                 extra_outputs.append(f"报告 {md_path} / {txt_path}")
         except Exception as exc:

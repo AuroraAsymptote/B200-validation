@@ -241,10 +241,22 @@ def diag_status(row):
             "skip": "SKIP", "skipped": "SKIP", "not run": "SKIP"}.get(state, "INCOMPLETE")
 
 
+def dcgm_root(doc):
+    # mndiag uses "DCGM Diagnostic" as a string label, diag may use an object.
+    for key in ("DCGM Diagnostic", "DCGM GPU Diagnostic"):
+        if isinstance(doc.get(key), dict):
+            return doc[key]
+    return doc
+
+
+def dcgm_gpu(row):
+    return row.get("entity_group_id") == 1 or str(row.get("entity_group", "")).lower() == "gpu"
+
+
 def dcgm(text, test, hosts=None, gpus_per_tray=4):
     expected_gpus = set(range(gpus_per_tray))
     doc = json.loads(text)
-    root = doc.get("DCGM Diagnostic") or doc.get("DCGM GPU Diagnostic") or doc
+    root = dcgm_root(doc)
     if doc.get("runtime_error") or root.get("runtime_error"):
         return "ERROR", str(doc.get("runtime_error") or root.get("runtime_error"))
     if doc.get("global_errors") or root.get("global_errors"):
@@ -267,9 +279,6 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
     if issues:
         return worst(i[0] for i in issues), " | ".join(i[1] for i in issues)[:750]
 
-    def gpu(row):
-        return str(row.get("entity_group", "")).lower() == "gpu" or row.get("entity_group_id") == 1
-
     if hosts:
         nodes = root.get("hosts") or doc["hosts"]
         meta = root.get("metadata") or doc["metadata"]
@@ -277,12 +286,12 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
         if (meta["num_hosts"] != len(hosts) or len(ids) != len(hosts)
                 or len(nodes) != len(hosts) or {n["hostname"] for n in nodes} != set(hosts)):
             return "INCOMPLETE", "mndiag 主机列表与本次清单不一致"
-        if any(sorted(int(e["entity_id"]) for e in n["entities"] if gpu(e)) != sorted(expected_gpus) for n in nodes):
+        if any(sorted(int(e["entity_id"]) for e in n["entities"] if dcgm_gpu(e)) != sorted(expected_gpus) for n in nodes):
             return "INCOMPLETE", "mndiag 每托盘 GPU 清单不完整"
         if names != {test}:
             return "INCOMPLETE", f"非预期插件 {names}"
         for t in tests:
-            actual = [(r["host_id"], int(r["entity_id"])) for r in t.get("results", []) if gpu(r)]
+            actual = [(r["host_id"], int(r["entity_id"])) for r in t.get("results", []) if dcgm_gpu(r)]
             if (len(actual) != len(ids) * gpus_per_tray
                     or set(actual) != {(i, g) for i in ids for g in expected_gpus}):
                 return "INCOMPLETE", (f"{test} 逐卡结果缺失或重复，"
@@ -295,9 +304,9 @@ def dcgm(text, test, hosts=None, gpus_per_tray=4):
         return "INCOMPLETE", f"缺少插件 {sorted(required - names)}"
     entities = {int(e["entity_id"])
                 for group in (root.get("entity_groups") or doc.get("entity_groups", []))
-                if gpu(group) for e in group["entities"]}
+                if dcgm_gpu(group) for e in group["entities"]}
     for t in tests:
-        results = sorted(int(r["entity_id"]) for r in t.get("results", []) if gpu(r))
+        results = sorted(int(r["entity_id"]) for r in t.get("results", []) if dcgm_gpu(r))
         if t["name"].lower() == "software" and not results:
             results = sorted(entities)
         if results != sorted(expected_gpus):

@@ -372,8 +372,7 @@ fi
             lambda t: ck.dcgm(t, test, gpus_per_tray=g_cnt), 10800, allow_skip=True)
     if test == "4" and raw_diag and ck.evaluate(lambda s: ck.dcgm(s, "4", gpus_per_tray=g_cnt), raw_diag)[0] == "PASS":
         try:
-            doc = json.loads(raw_diag)
-            root = doc.get("DCGM Diagnostic") or doc.get("DCGM GPU Diagnostic") or doc
+            root = ck.dcgm_root(json.loads(raw_diag))
             bad_per_gpu = {g: 0 for g in range(g_cnt)}
             for cat in root.get("test_categories", []):
                 for t_item in cat.get("tests", []):
@@ -477,13 +476,13 @@ def mndiag(run, plugin, tag, params, budget):
     # Preserve the original head report and give each tray its own matching entity rows.
     try:
         doc = json.loads(raw)
-        root = doc.get("DCGM Diagnostic") or doc.get("DCGM GPU Diagnostic") or doc
+        root = ck.dcgm_root(doc)
         test = root["test_categories"][0]["tests"][0]
         nodes = root.get("hosts") or doc["hosts"]
         by_name = {n["hostname"]: n["host_id"] for n in nodes}
         for h in run.hosts:
             rows = [r for r in test.get("results", []) if h in by_name and r["host_id"] == by_name[h]
-                    and (r.get("entity_group_id") == 1 or r.get("entity_group","").lower() == "gpu")]
+                    and ck.dcgm_gpu(r)]
             file = tag+".entities.json"
             (run.folder(h)/file).write_text(json.dumps(rows, indent=2), encoding="utf-8")
             states = {int(r["entity_id"]): r["status"] for r in rows}
