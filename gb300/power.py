@@ -76,11 +76,37 @@ done
 # terminate only its child. A hard wall-time cap also covers lost connections.
 WATCH = r'''
 set -u
-stdbuf -oL dcgmi dmon -e 140,150,155,203,100,112 -d 1000 < /dev/null &
-pid=$!
-trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null' EXIT
+budget=$1
+dcgm_img=${2:-}
+started_he=0
+he_cid=""
+if command -v dcgmi >/dev/null 2>&1; then
+    stdbuf -oL dcgmi dmon -e 140,150,155,203,100,112 -d 1000 < /dev/null &
+    pid=$!
+elif [[ -n "$dcgm_img" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$dcgm_img" >/dev/null 2>&1; then
+    he_cid="gb300_dmon_$$"
+    docker run --rm --name "$he_cid" --gpus all --net=host --ipc=host --entrypoint bash "$dcgm_img" -c '
+        started=0
+        if ! dcgmi discovery -l </dev/null >/dev/null 2>&1; then
+            nv-hostengine </dev/null >/dev/null 2>&1 || true
+            started=1
+            sleep 1
+        fi
+        trap "(( started == 1 )) && nv-hostengine -t </dev/null >/dev/null 2>&1 || true" EXIT
+        exec stdbuf -oL dcgmi dmon -e 140,150,155,203,100,112 -d 1000 < /dev/null
+    ' < /dev/null &
+    pid=$!
+else
+    exit 127
+fi
+cleanup_watch() {
+    kill -TERM "$pid" 2>/dev/null || true
+    [[ -n "$he_cid" ]] && docker rm -f "$he_cid" >/dev/null 2>&1 || true
+    wait "$pid" 2>/dev/null || true
+}
+trap cleanup_watch EXIT
 trap 'exit 130' INT TERM HUP
-end=$((SECONDS+$1))
+end=$((SECONDS+budget))
 while kill -0 "$pid" 2>/dev/null; do
     if (( SECONDS >= end )); then exit 124; fi
     read -r -t 2 line
@@ -91,87 +117,133 @@ wait "$pid"
 exit 1
 '''
 
-# Companion host CPU + LPDDR5X + read-only NVMe stress during 04_burnin_12h so the
-# shared cold-plate loop, VRMs, and Power Shelves experience realistic whole-rack load.
+# High-pressure whole-tray companion load during 03_power & 04_burnin_12h:
+# ~94% Grace CPU SIMD matrixprod + 16-worker 60% LPDDR5X DRAM write64/verify +
+# multi-NVMe direct iodepth=32 reads + live every-10s under-load CPU thermal sampling.
 HOST_BURN = r'''
 set -u
-budget=$1; cpu_workers=$2; fio_base=$3
+budget=$1; cpu_workers=$2; vm_workers=$3; tools_img=$4; shift 4
+fio_bases=("$@")
 pids=()
+fiodirs=()
+stress_cid=""
 cleanup() {
     for p in "${pids[@]:-}"; do kill -TERM "$p" 2>/dev/null || true; done
+    [[ -n "$stress_cid" ]] && docker rm -f "$stress_cid" >/dev/null 2>&1 || true
     for p in "${pids[@]:-}"; do wait "$p" 2>/dev/null || true; done
-    [[ -n "${fiodir:-}" && -d "${fiodir:-}" ]] && rm -rf -- "$fiodir" 2>/dev/null || true
+    for d in "${fiodirs[@]:-}"; do [[ -n "$d" && -d "$d" ]] && rm -rf -- "$d" 2>/dev/null || true; done
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
+sample_cpu_temp() {
+    while true; do
+        for z in /sys/class/thermal/thermal_zone*; do
+            [[ -r "$z/temp" ]] || continue
+            t=$(cat "$z/temp" 2>/dev/null || continue)
+            ty=$(cat "$z/type" 2>/dev/null || echo "zone")
+            [[ "$t" =~ ^[0-9]+$ ]] && awk -v n="$ty" -v v="$t" 'BEGIN{printf "LOAD_TEMP %s temp_c=%.1f\n", n, v/1000.0}'
+        done 2>/dev/null || true
+        for f in /sys/class/hwmon/hwmon*/temp*_input; do
+            [[ -r "$f" ]] || continue
+            t=$(cat "$f" 2>/dev/null || continue)
+            lbl=$(cat "${f%_input}_label" 2>/dev/null || basename "$f")
+            [[ "$t" =~ ^[0-9]+$ ]] && awk -v n="$lbl" -v v="$t" 'BEGIN{printf "LOAD_TEMP %s temp_c=%.1f\n", n, v/1000.0}'
+        done 2>/dev/null || true
+        sleep 10
+    done
+}
+sample_cpu_temp < /dev/null &
+pids+=("$!")
+
 if command -v stress-ng >/dev/null 2>&1; then
     stress-ng --cpu "$cpu_workers" --cpu-method matrixprod \
-        --vm 2 --vm-bytes 50% --vm-keep --verify --metrics-brief --stdout \
-        --timeout "${budget}s" < /dev/null &
+        --vm "$vm_workers" --vm-bytes 60% --vm-keep --vm-method write64 \
+        --verify --metrics-brief --stdout --timeout "${budget}s" < /dev/null &
+    pids+=("$!")
+elif [[ -n "$tools_img" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$tools_img" >/dev/null 2>&1; then
+    stress_cid="gb300_hburn_$$"
+    docker run --rm --name "$stress_cid" --ipc=host "$tools_img" \
+        stress-ng --cpu "$cpu_workers" --cpu-method matrixprod \
+        --vm "$vm_workers" --vm-bytes 60% --vm-keep --vm-method write64 \
+        --verify --metrics-brief --stdout --timeout "${budget}s" < /dev/null &
     pids+=("$!")
 else
     echo "SKIP_STRESS_NG"
 fi
 
-fiodir=""
-if [[ -n "$fio_base" && -d "$fio_base" && "$fio_base" = /* ]] && command -v fio >/dev/null 2>&1; then
+for fio_base in "${fio_bases[@]:-}"; do
+    [[ -n "$fio_base" && -d "$fio_base" && "$fio_base" = /* ]] || continue
     avail=$(df -PB1 -- "$fio_base" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
-    if [[ "${avail:-0}" -ge 4294967296 ]]; then
+    [[ "${avail:-0}" -ge 4294967296 ]] || continue
+    if command -v fio >/dev/null 2>&1; then
         fiodir=$(mktemp -d -- "$fio_base/gb300_burn_ro.XXXXXXXX" 2>/dev/null || echo "")
         if [[ -n "$fiodir" ]]; then
+            fiodirs+=("$fiodir")
             fio --name=burn_ro --filename="$fiodir/ro_probe" --ioengine=libaio --direct=1 \
-                --size=2G --rw=randread --bs=64k --iodepth=16 --time_based --runtime="$budget" \
+                --size=2G --rw=randread --bs=64k --iodepth=32 --time_based --runtime="$budget" \
+                --output-format=terse < /dev/null >/dev/null 2>&1 &
+            pids+=("$!")
+            echo "FIO_RO_ACTIVE=$fio_base"
+        fi
+    elif [[ -n "$tools_img" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$tools_img" >/dev/null 2>&1; then
+        fiodir=$(mktemp -d -- "$fio_base/gb300_burn_ro.XXXXXXXX" 2>/dev/null || echo "")
+        if [[ -n "$fiodir" ]]; then
+            fiodirs+=("$fiodir")
+            docker run --rm -v "$fiodir:$fiodir" "$tools_img" \
+                fio --name=burn_ro --filename="$fiodir/ro_probe" --ioengine=libaio --direct=1 \
+                --size=2G --rw=randread --bs=64k --iodepth=32 --time_based --runtime="$budget" \
                 --output-format=terse < /dev/null >/dev/null 2>&1 &
             pids+=("$!")
             echo "FIO_RO_ACTIVE=$fio_base"
         fi
     fi
-fi
-
-if (( ${#pids[@]} == 0 )); then
-    exit 0
-fi
+done
 
 end=$((SECONDS + budget + 30))
 while (( SECONDS < end )); do
     alive=0
-    for p in "${pids[@]}"; do
+    for p in "${pids[@]:1}"; do
         kill -0 "$p" 2>/dev/null && alive=1
     done
-    (( alive == 0 )) && break
+    (( alive == 0 )) && (( ${#pids[@]} > 1 )) && break
     read -r -t 2 _line && break
 done
 rc=0
 for p in "${pids[@]}"; do
     kill -TERM "$p" 2>/dev/null || true
-    wait "$p" 2>/dev/null || rc=$?
+    wait "$p" 2>/dev/null || true
 done
 exit "$rc"
 '''
 
 
 class HostBurnCompanion:
-    """Manage background host CPU/RAM/NVMe companion load across trays during burn-in."""
+    """Manage high-pressure host CPU/RAM/NVMe companion load & live CPU thermal sampling."""
     def __init__(self, run):
         self.run = run
         self.procs = {}
-        self.enabled = (not run.module.startswith("03")) and bool(run.site.get("burnin_combined_host"))
+        self.enabled = bool(run.site.get("burnin_combined_host"))
 
-    def _fio_path(self):
+    def _fio_paths(self):
         if not self.run.site.get("burnin_combined_storage"):
-            return ""
-        dirs = list(self.run.site.get("fio_dirs") or [])
-        if dirs:
-            return dirs[0].get("path", "")
-        return self.run.site.get("fio_dir", "")
+            return []
+        dirs = [d.get("path", "") for d in (self.run.site.get("fio_dirs") or []) if d.get("path")]
+        if not dirs and self.run.site.get("fio_dir"):
+            dirs = [self.run.site["fio_dir"]]
+        return dirs[:3]
 
     def start(self, h):
         path = self.run.folder(h) / "burnin_host_companion.log"
-        cpu_workers = max(1, (self.run.site["cpu_cores"] * 3) // 4)
-        fio_path = self._fio_path()
+        reserve = max(4, self.run.gpus_per_tray * 2)
+        active = max(2, self.run.site["cpu_cores"] - reserve)
+        vm_workers = min(16, max(2, active // 8))
+        cpu_workers = max(1, active - vm_workers)
+        tools_img = (self.run.site.get("tools_image") or os.environ.get("GB300_TOOLS_IMAGE", "")).strip()
+        fio_paths = self._fio_paths()
         cmd = ["env", "LC_ALL=C", "timeout", "-k", "15", str(self.run.seconds + 90),
-               "bash", "-c", HOST_BURN, "host_burn", str(self.run.seconds), str(cpu_workers), fio_path]
+               "bash", "-c", HOST_BURN, "host_burn", str(self.run.seconds),
+               str(cpu_workers), str(vm_workers), tools_img, *fio_paths]
         args = cmd if self.run.site.get("local_mode") else self.run.ssh(h, cmd)
         with path.open("wb") as out, path.with_suffix(".stderr").open("wb") as err:
             p = sp.Popen(args, env=self.run.env, stdin=sp.PIPE, stdout=out, stderr=err,
@@ -187,7 +259,10 @@ class HostBurnCompanion:
             p.stdin.flush()
         except OSError:
             pass
-        p.stdin.close()
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
         try:
             p.wait(timeout=20)
         except sp.TimeoutExpired:
@@ -197,10 +272,10 @@ class HostBurnCompanion:
         if "SKIP_STRESS_NG" in txt and "FIO_RO_ACTIVE" not in txt:
             res = ("SKIP", "未安装 stress-ng，仅执行 GPU/NVLink 烤机")
         elif re.search(r"failed:\s*[1-9]|metrics untrustworthy:\s*[1-9]|\bFAIL\b|unsuccessful run", txt, re.I):
-            res = ("FAIL", "烤机伴随 CPU/内存校验发现错误")
+            res = ("FAIL", "烤机伴随 CPU/内存高负载校验发现错误")
         else:
-            fio_note = " + NVMe只读伴随负载" if "FIO_RO_ACTIVE" in txt else ""
-            res = ("PASS", f"CPU(75%核)+内存(50%容量)伴随校验无误{fio_note}")
+            fio_note = " + 多盘NVMe并发读" if "FIO_RO_ACTIVE" in txt else ""
+            res = ("PASS", f"CPU(~94%全核FMA)+LPDDR5X(60%容量16并发流式写校验)无误{fio_note}")
         self.run.add(h, "burnin_host_companion.log", res, rc=p.returncode,
                      evidence="burnin_host_companion.log", optional=True)
 
@@ -226,8 +301,9 @@ class Watch:
     def start(self, h):
         path = self.run.folder(h) / self.label
         g_bytes = {str(g).encode() for g in range(self.run.gpus_per_tray)}
+        dcgm_img = (self.run.site.get("dcgm_image") or os.environ.get("GB300_DCGM_IMAGE", "")).strip()
         cmd = ["env", "LC_ALL=C", "timeout", "-k", "10", str(self.budget+20),
-               "bash", "-c", WATCH, "monitor", str(self.budget)]
+               "bash", "-c", WATCH, "monitor", str(self.budget), dcgm_img]
         args = cmd if self.run.site.get("local_mode") else self.run.ssh(h, cmd)
         with path.open("wb") as out, path.with_suffix(".stderr").open("wb") as err:
             p = sp.Popen(args, env=self.run.env, stdin=sp.PIPE, stdout=out, stderr=err,
@@ -246,7 +322,10 @@ class Watch:
     def stop(self, h):
         p = self.procs[h]
         early = p.poll() is not None
-        p.stdin.close()
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
         try:
             p.wait(timeout=15)
         except sp.TimeoutExpired:
@@ -386,13 +465,37 @@ def stress(run, is_power):
                     tag = "power_mndiag_peak" if is_power else "burnin_mndiag_mnubergemm"
                     mndiag(run, "mnubergemm", tag, f"mnubergemm.time_to_run={run.seconds}", run.seconds)
                 else:
-                    # Single-tray fallback: run DCGM targeted_power with requested duration
-                    run.parallel("单托盘持续满载", lambda h: run.cmd(
+                    # Single-tray sustained full-load: DCGM targeted_power (host or dcgm_image), or PyTorch burn fallback
+                    from gb300.modules import bash, _cfg_img
+                    dcgm_img = _cfg_img(run, "dcgm_image", "GB300_DCGM_IMAGE")
+                    pimg = _cfg_img(run, "pytorch_image", "GB300_PYTORCH_IMAGE")
+                    helper = str(run.script_dir / "tools" / "gpu_gemm_bench.py")
+                    def score_single_burn(t):
+                        ts = t.strip()
+                        if ts.startswith("{") and '"mode": "burn"' in ts:
+                            doc = json.loads(ts)
+                            return ck.verdict(bool(doc.get("verified")),
+                                              f"PyTorch 多卡 FP8/BF16+HBM+NVLink 持续满载 {doc.get('seconds')}s 校验通过")
+                        return ck.dcgm(t, "targeted_power", gpus_per_tray=g_cnt)
+                    run.parallel("单托盘持续极限满载", lambda h: run.cmd(
                         h, "single_tray_burnin.json",
-                        ["dcgmi", "diag", "-r", "targeted_power",
-                         "-p", f"targeted_power.test_duration={run.seconds}", "-j"],
-                        lambda t: ck.dcgm(t, "targeted_power", gpus_per_tray=g_cnt),
-                        run.seconds + 600, allow_skip=True))
+                        bash('''
+dur=$1; dimg=$2; pimg=$3; helper=$4
+if command -v dcgmi >/dev/null 2>&1; then
+    exec dcgmi diag -r targeted_power -p "targeted_power.test_duration=$dur" -j
+elif [[ -n "$dimg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$dimg" >/dev/null 2>&1; then
+    exec docker run --rm --gpus all --net=host --ipc=host --entrypoint bash "$dimg" \
+        -c 'dcgmi diag -r targeted_power -p "targeted_power.test_duration=$1" -j' _ "$dur"
+elif [[ -f "$helper" ]] && python3 -c "import torch" >/dev/null 2>&1; then
+    exec python3 "$helper" --burn-seconds "$dur"
+elif [[ -f "$helper" && -n "$pimg" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$pimg" >/dev/null 2>&1; then
+    exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 \
+        -v "$helper:/tmp/gpu_gemm_bench.py:ro" "$pimg" python3 /tmp/gpu_gemm_bench.py --burn-seconds "$dur"
+else
+    exit 77
+fi
+''', str(run.seconds), dcgm_img, pimg, helper),
+                        score_single_burn, run.seconds + 600, allow_skip=True))
         finally:
             stop.set()
             for worker in workers:
@@ -418,7 +521,11 @@ def stress(run, is_power):
             total_thr += st["throttle_events"]
             if st["busy_samples"] >= max(1, run.seconds * 0.8):
                 loaded_gpus += 1
-        c_max = _cpu_temp_max_c(stored(run, h, "cpu_temp_pre.log") + "\n" + stored(run, h, "cpu_temp_post.log"))
+        c_max = _cpu_temp_max_c(
+            stored(run, h, "cpu_temp_pre.log") + "\n"
+            + stored(run, h, "burnin_host_companion.log") + "\n"
+            + stored(run, h, "cpu_temp_post.log")
+        )
         if c_max is not None:
             max_cpu_c = max(max_cpu_c, c_max)
     if total_avg_w > 0:

@@ -19,28 +19,31 @@ from gb300 import acceptance as runner
 
 BUNDLE_ITEMS = [
     ("debs", "cuda-keyring", "debs/cuda-keyring_1.1-1_all.deb", True,
-     "CUDA 13 ARM64(SBSA) APT Keyring"),
-    ("debs", "hpc-benchmarks-deb",
-     "debs/nvidia-hpc-benchmarks-local-repo-ubuntu2404-26.11_1.0-1_arm64.deb", False,
-     "HPC-Benchmarks 26.11 ARM64 裸机离线包 (与容器镜像二选一)"),
+     "CUDA 13 Ubuntu 24.04 ARM64(SBSA) APT Keyring"),
+    ("debs", "dcgm-debs", "debs/dcgm/datacenter-gpu-manager-4-*_arm64.deb", False,
+     "DCGM 4.8.0-2 ARM64 宿主机离线包 (含 multinode-cuda13)"),
     ("images", "hpc-benchmarks-img", "images/hpc-benchmarks_26.11_arm64.tar*", False,
-     "NGC hpc-benchmarks:26.11 ARM64 镜像包 (与裸机 deb 二选一)"),
+     "NGC hpc-benchmarks:26.11 linux/arm64 镜像包 (HPL-MxP / NCCL / NVSHMEM / fp64emu2)"),
+    ("images", "pytorch-img", "images/pytorch_26.*_arm64.tar*", False,
+     "NGC pytorch:26.12-py3 linux/arm64 镜像包 (16384^3 稠密 GEMM 与 CUDA 13.5 编译环境)"),
     ("images", "dcgm-img", "images/dcgm_4.8.0-ubuntu24.04_arm64.tar*", False,
-     "NGC dcgm:4.8.0 ARM64 镜像包 (可选，宿主机建议裸机装 DCGM)"),
+     "NGC dcgm:4.8.0-ubuntu24.04 linux/arm64 镜像包 (单托盘诊断兜底)"),
     ("sources", "nvbandwidth", "sources/nvbandwidth*.tar.gz", True,
      "NVIDIA nvbandwidth 源码包 (v1.0.0)"),
+    ("sources", "nvloom", "sources/nvloom*.tar.gz", False,
+     "NVIDIA nvloom 源码包 (v2.3.0，MNNVL 并发织物压测)"),
     ("sources", "stream", "sources/STREAM*.tar.gz", True,
      "STREAM 内存带宽基准源码包"),
     ("sources", "cutlass", "sources/cutlass*.tar.gz", False,
-     "NVIDIA CUTLASS 源码包 (编译 SM103 cutlass_profiler，可选)"),
+     "NVIDIA CUTLASS 源码包 (v4.9.1，编译 SM103a FP4 cutlass_profiler)"),
     ("sources", "gdrcopy", "sources/gdrcopy*.tar.gz", False,
      "NVIDIA GDRCopy 源码包 (v2.7，可选)"),
     ("sources", "open-nvdebug", "sources/open-nvdebug*.tar.gz", False,
-     "NVIDIA open-nvdebug 诊断归档工具源码包 (可选)"),
+     "NVIDIA open-nvdebug 诊断归档工具源码包 (v2.2.0，可选)"),
     ("sources", "cuda-samples", "sources/cuda-samples*.tar.gz", False,
      "NVIDIA CUDA Samples 源码包 (v13.5，可选)"),
     ("sources", "nccl-tests", "sources/nccl-tests*.tar.gz", False,
-     "NVIDIA nccl-tests 独立源码包 (可选，HPC-Benchmarks 已内置)"),
+     "NVIDIA nccl-tests 独立源码包 (v2.22.0，可选)"),
 ]
 
 APT_EXPECTED_PKGS = (
@@ -157,8 +160,8 @@ def check_bundle(bundle_dir: Path, verify_hash: bool = False):
             "description": desc,
         })
 
-    # Either bare-metal ARM64 deb OR NGC ARM64 image satisfies HPC-Benchmarks deliverable
-    report["hpc_deliverable_ok"] = bool({"hpc-benchmarks-deb", "hpc-benchmarks-img"} & found_keys)
+    # Either DCGM host debs OR NGC hpc-benchmarks ARM64 image satisfies core deliverable check
+    report["hpc_deliverable_ok"] = bool({"dcgm-debs", "hpc-benchmarks-img"} & found_keys)
 
     apt_dir = bundle_dir / "apt_arm64"
     apt_files = sorted(apt_dir.glob("*.deb")) if apt_dir.is_dir() else []

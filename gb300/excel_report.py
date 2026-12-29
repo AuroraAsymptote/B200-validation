@@ -552,7 +552,8 @@ def build_autofill_plan(runs_by_mod: dict, spec_doc: dict):
     put("供电与长稳", "F19", thr["hbm_temp_max_c"], only_if_empty=True)
     put("供电与长稳", "F20", thr["cpu_temp_max_c"], only_if_empty=True)
     if site.get("burnin_min_seconds"):
-        put("供电与长稳", "F21", round(site["burnin_min_seconds"] / 3600.0, 2), only_if_empty=True)
+        hrs = round(site["burnin_min_seconds"] / 3600.0, 2)
+        put("供电与长稳", "F21", hrs, only_if_empty=(int(site["burnin_min_seconds"]) == 43200))
 
     rack_w_max = find_metric("rack_w_max")
     if rack_w_max is not None:

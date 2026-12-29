@@ -35,7 +35,56 @@ export REDFISH_USER="${REDFISH_USER:-}"
 export REDFISH_PASS="${REDFISH_PASS:-}"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
+# 允许在 sudo / root 或容器 root 环境下安全运行 OpenMPI 与 DCGM 多节点任务
+export OMPI_ALLOW_RUN_AS_ROOT=1
+export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+export DCGM_MPIRUN_ALLOW_RUN_AS_ROOT=1
+
+# 零网络本地离线镜像自动探测（仅在实际启动测试模块 run_module 时调用本地 docker image inspect，绝不联网拉取）
+_has_local_img() {
+  command -v docker >/dev/null 2>&1 && docker image inspect "$1" >/dev/null 2>&1
+}
+
+detect_local_images() {
+  if [[ -z "${GB300_HPC_IMAGE:-}" ]] && [[ ! -x "${HPC_BENCH_DIR}/hpl-mxp.sh" ]]; then
+    for _cand in "${HPC_IMAGE:-}" "nvcr.io/nvidia/hpc-benchmarks:26.11" "nvcr.io/nvidia/hpc-benchmarks:26.02.01"; do
+      if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
+        export GB300_HPC_IMAGE="$_cand"
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "${GB300_PYTORCH_IMAGE:-}" ]] && ! python3 -c "import torch; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+    for _cand in "${PYTORCH_IMAGE:-}" "nvcr.io/nvidia/pytorch:26.12-py3" "nvcr.io/nvidia/pytorch:26.11-py3" "lmsysorg/sglang:v0.5.23"; do
+      if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
+        export GB300_PYTORCH_IMAGE="$_cand"
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "${GB300_DCGM_IMAGE:-}" ]] && ! command -v dcgmi >/dev/null 2>&1; then
+    for _cand in "${DCGM_IMAGE:-}" "nvcr.io/nvidia/cloud-native/dcgm:4.8.0-ubuntu24.04" "nvcr.io/nvidia/cloud-native/dcgm:4.7.1-ubuntu24.04"; do
+      if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
+        export GB300_DCGM_IMAGE="$_cand"
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "${GB300_TOOLS_IMAGE:-}" ]]; then
+    for _cand in "${TOOLS_IMAGE:-}" "gb300-tools:ubuntu24.04" "jwy/gb300-tools:ubuntu24.04"; do
+      if [[ -n "$_cand" ]] && _has_local_img "$_cand"; then
+        export GB300_TOOLS_IMAGE="$_cand"
+        break
+      fi
+    done
+  fi
+}
+
 run_module() {
   umask 077
+  detect_local_images
   exec python3 -B -m gb300.acceptance "$@"
 }

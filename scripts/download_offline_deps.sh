@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在有外网的准备机（支持 x86_64 或 arm64 Linux）一键下载 GB300 NVL72 (Ubuntu 24.04 ARM64/SBSA) 离线测试依赖包
+# 在有外网的准备机（支持 x86_64 或 arm64 Linux）一键下载 GB300 NVL72 (Ubuntu 24.04 ARM64/SBSA) 离线测试依赖包与镜像
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,27 +12,52 @@ DO_IMAGES=0
 DO_APT=0
 DRY_RUN=0
 
-# 官方直链（全部面向 GB300 Grace-Blackwell Ubuntu 24.04 ARM64 / SBSA）
-URL_CUDA_KEYRING="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb"
-URL_HPCB_DEB="https://developer.download.nvidia.com/compute/hpc-benchmarks/26.11/local_installers/nvidia-hpc-benchmarks-local-repo-ubuntu2404-26.11_1.0-1_arm64.deb"
-URL_HPCB_MD5="https://developer.download.nvidia.com/compute/hpc-benchmarks/26.11/local_installers/nvidia-hpc-benchmarks-26.11.md5sum.txt"
+# 1. 官方联网核验直链：Ubuntu 24.04 ARM64 (SBSA) CUDA Keyring 与 DCGM 4.8.0-2 (含 multinode-cuda13) 全套离线 deb 包
+SBSA_REPO="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa"
+URL_CUDA_KEYRING="${SBSA_REPO}/cuda-keyring_1.1-1_all.deb"
 
+DCGM_ARM64_DEBS=(
+  "datacenter-gpu-manager-4-core_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-cuda13_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-proprietary_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-proprietary-cuda13_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-multinode_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-multinode-cuda13_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-dcgmproftesterkernels_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-cuda13-cublas_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-cuda13-curand_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-cuda13-cusparselt_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-cuda13-nccl_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-cuda13-ubergemm2_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-module-config_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-module-diag_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-module-health_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-module-introspect_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-module-nvswitch_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-module-policy_4.8.0-2_arm64.deb"
+  "datacenter-gpu-manager-4-module-sysmon_4.8.0-2_arm64.deb"
+)
+
+# 2. 官方联网核验 NGC linux/arm64 镜像标签（支持 Blackwell Ultra sm_103 / CUDA 13.5 / NCCL 2.32 / NVSHMEM 3.8）
 IMG_HPCB="nvcr.io/nvidia/hpc-benchmarks:26.11"
+IMG_PYTORCH="nvcr.io/nvidia/pytorch:26.12-py3"
 IMG_DCGM="nvcr.io/nvidia/cloud-native/dcgm:4.8.0-ubuntu24.04"
 
+# 3. 官方联网核验 GitHub Release 固定版本源码包
 declare -A SOURCE_URLS=(
   ["nvbandwidth-v1.0.0.tar.gz"]="https://github.com/NVIDIA/nvbandwidth/archive/refs/tags/v1.0.0.tar.gz"
+  ["nvloom-v2.3.0.tar.gz"]="https://github.com/NVIDIA/nvloom/archive/refs/tags/v2.3.0.tar.gz"
+  ["cutlass-v4.9.1.tar.gz"]="https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.9.1.tar.gz"
+  ["nccl-tests-v2.22.0.tar.gz"]="https://github.com/NVIDIA/nccl-tests/archive/refs/tags/v2.22.0.tar.gz"
   ["STREAM-master.tar.gz"]="https://github.com/jeffhammond/STREAM/archive/refs/heads/master.tar.gz"
-  ["cutlass-main.tar.gz"]="https://github.com/NVIDIA/cutlass/archive/refs/heads/main.tar.gz"
   ["gdrcopy-v2.7.tar.gz"]="https://github.com/NVIDIA/gdrcopy/archive/refs/tags/v2.7.tar.gz"
   ["open-nvdebug-v2.2.0.tar.gz"]="https://github.com/NVIDIA/open-nvdebug/archive/refs/tags/nvdebug-v2.2.0-release.tar.gz"
   ["cuda-samples-v13.5.tar.gz"]="https://github.com/NVIDIA/cuda-samples/archive/refs/tags/v13.5.tar.gz"
-  ["nccl-tests-master.tar.gz"]="https://github.com/NVIDIA/nccl-tests/archive/refs/heads/master.tar.gz"
 )
 
 APT_PACKAGES=(
   fio libaio1t64 stress-ng iperf3 nvme-cli ipmitool numactl
-  perftest rdma-core ibverbs-utils ethtool pciutils
+  perftest rdma-core ibverbs-utils ethtool pciutils dmidecode
   openmpi-bin libopenmpi-dev pdsh rasdaemon rsync tmux
   gcc g++ make cmake ninja-build libboost-program-options-dev
 )
@@ -43,12 +68,12 @@ usage() {
   bash scripts/download_offline_deps.sh [选项]
 
 选项:
-  --all                 下载 NVIDIA ARM64 离线 deb 包 + 全部开源基准源码 + Ubuntu 24.04 ARM64 工具包（默认）
-  --all-with-images     在 --all 基础上，额外拉取并导出 NGC linux/arm64 容器镜像（约 10+ GB）
-  --debs                仅下载 CUDA ARM64 Keyring 与 HPC-Benchmarks 26.11 ARM64 裸机离线包 (1.85 GB)
-  --sources             仅下载开源基准与诊断工具源码包 (STREAM / nvbandwidth / CUTLASS / GDRCopy / NVDebug 等)
-  --images              仅拉取并导出 NGC linux/arm64 容器镜像 (支持 crane / skopeo / docker)
-  --apt                 仅缓存 Ubuntu 24.04 (noble) arm64 系统工具离线 .deb 包 (本机 arm64 或通过 docker)
+  --all                 下载宿主机离线 deb 包(DCGM 4.8.0-2 全套) + 全部开源基准源码 + Ubuntu 24.04 ARM64 工具包
+  --all-with-images     推荐：在 --all 基础上，一并拉取并导出 3 个 NGC linux/arm64 核心测试镜像（纯离线开箱即测）
+  --debs                仅下载 CUDA ARM64 Keyring 与 DCGM 4.8.0-2 (含 multinode-cuda13) ARM64 离线 deb 包
+  --sources             仅下载开源基准源码包 (nvbandwidth v1.0.0 / nvloom v2.3.0 / CUTLASS v4.9.1 / STREAM 等)
+  --images              仅拉取并导出 NGC linux/arm64 容器镜像 (hpc-benchmarks:26.11 / pytorch:26.12-py3 / dcgm:4.8.0)
+  --apt                 仅缓存 Ubuntu 24.04 (noble) arm64 宿主机系统工具离线 .deb 包
   --out <DIR>           指定离线包输出目录 (默认: ./offline_bundle)
   --dry-run             仅打印将要下载的链接与命令，不实际下载
   -h, --help            显示本帮助说明
@@ -131,49 +156,43 @@ write_helper_scripts() {
   (( DRY_RUN == 1 )) && return 0
   mkdir -p "$OUT_DIR"
   cat > "$OUT_DIR/VENDOR_PORTAL_CHECKLIST.txt" <<'EOF'
-以下系统/固件组件通常由整机交付方预装，或需登录 NVIDIA 企业支持门户 / 开发者门户按精确版本下载：
+以下底层驱动与固件基线由整机交付方随柜预装（或从 NVIDIA 官方门户离线获取），开测前由 00_run_env.sh 自动清点核验：
 
-1. Ubuntu Server 24.04 LTS (ARM64, 64KB 页 HWE 内核) / NVIDIA DGX OS
+1. Ubuntu Server 24.04 LTS (arm64, 64 KiB 页内核) / NVIDIA DGX OS 7+
    - https://ubuntu.com/download/server/arm
-   - https://enterprise-support.nvidia.com/s/
 
-2. NVIDIA Datacenter GPU Driver R580+ & nvidia-imex (arm64-sbsa, 推荐 >= 580.167.08, 18 托盘一致)
-   - https://developer.nvidia.com/datacenter-driver-downloads
-   - CUDA APT 源:https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/
+2. NVIDIA Datacenter GPU Driver R580 LTS (>= 580.95.05，当前最新 580.196.11) 或 R595 (595.112.13) + 同版本 nvidia-imex
+   - https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/
 
-3. CUDA Toolkit 13.0.2+ & DCGM 4.8+ (含 datacenter-gpu-manager-4-cuda13 与 datacenter-gpu-manager-4-multinode-cuda13)
-   - https://developer.nvidia.com/cuda-downloads
-   - https://docs.nvidia.com/datacenter/dcgm/latest/installation.html
+3. NVIDIA DOCA-Host / DOCA-OFED 3.6.1 LTS (arm64-sbsa, 含 CX-8/BF3 mlx5 驱动、GPUDirect RDMA、perftest)
+   - https://linux.mellanox.com/public/repo/doca/latest-3.6-LTS/ubuntu24.04/arm64-sbsa/
 
-4. NVIDIA DOCA-Host / DOCA-OFED >= 3.2.1 LTS (arm64-sbsa, 含 CX-8/BF3 驱动、mlxfwmanager、perftest)
-   - https://developer.nvidia.com/doca-downloads
-   - https://linux.mellanox.com/public/repo/doca/latest/ubuntu24.04/arm64-sbsa/
-
-5. NVSwitch OS (NVOS >= 25.02.4354, 运行于 9 台 NVLink Switch 托盘)
+4. NVLink Switch Tray NVOS (>= 25.02.2579 / 25.08 / 26.x，9 台交换托盘版本一致)
    - https://enterprise-support.nvidia.com/s/
 EOF
 
   cat > "$OUT_DIR/install_on_gb300.sh" <<'EOF'
 #!/usr/bin/env bash
-# 在离线 GB300 计算托盘（Ubuntu 24.04 ARM64）上安装已下载的离线包与编译 STREAM / nvbandwidth
+# 在离线 GB300 计算托盘（Ubuntu 24.04 ARM64，需 sudo / root 权限）上离线安装工具包、DCGM 4.8 多节点包与容器镜像
 set -euo pipefail
+if [[ $EUID -ne 0 ]]; then
+  echo "请使用 sudo 运行本离线安装脚本: sudo bash $0" >&2
+  exit 1
+fi
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "[1/4] 安装 Ubuntu 24.04 ARM64 离线工具包 (apt_arm64/*.deb)..."
+echo "[1/4] 离线安装 Ubuntu 24.04 ARM64 宿主机系统工具包 (apt_arm64/*.deb)..."
 if compgen -G "${BUNDLE_DIR}/apt_arm64/*.deb" >/dev/null 2>&1; then
-  dpkg -i "${BUNDLE_DIR}"/apt_arm64/*.deb || apt-get -f install -y --no-download || true
+  dpkg -i "${BUNDLE_DIR}"/apt_arm64/*.deb || true
 fi
 
-echo "[2/4] 安装 HPC-Benchmarks 26.11 ARM64 本地离线仓库..."
-if compgen -G "${BUNDLE_DIR}/debs/nvidia-hpc-benchmarks-local-repo-*.deb" >/dev/null 2>&1; then
-  dpkg -i "${BUNDLE_DIR}"/debs/nvidia-hpc-benchmarks-local-repo-*.deb
-  cp -f /var/nvidia-hpc-benchmarks-local-repo-*/nvidia-hpc-benchmarks-*-keyring.gpg /usr/share/keyrings/ 2>/dev/null || true
-  apt-get update -o Dir::Etc::sourcelist="sources.list.d/nvidia-hpc-benchmarks-local.list" \
-                 -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" || true
-  apt-get install -y --no-download nvidia-hpc-benchmarks || true
+echo "[2/4] 离线安装 DCGM 4.8.0-2 与 multinode-cuda13 多节点插件 (debs/dcgm/*.deb)..."
+if compgen -G "${BUNDLE_DIR}/debs/dcgm/*.deb" >/dev/null 2>&1; then
+  dpkg -i "${BUNDLE_DIR}"/debs/dcgm/*.deb || true
+  systemctl enable --now nvidia-dcgm >/dev/null 2>&1 || true
 fi
 
-echo "[3/4] 导入可选容器镜像 (images/*.tar*)..."
+echo "[3/4] 离线导入 NGC linux/arm64 测试容器镜像 (images/*.tar*)..."
 if command -v docker >/dev/null 2>&1 && compgen -G "${BUNDLE_DIR}/images/*.tar*" >/dev/null 2>&1; then
   for img in "${BUNDLE_DIR}"/images/*.tar*; do
     echo "  docker load < $img"
@@ -181,7 +200,7 @@ if command -v docker >/dev/null 2>&1 && compgen -G "${BUNDLE_DIR}/images/*.tar*"
   done
 fi
 
-echo "[4/4] 编译安装 OpenMP STREAM (/usr/local/bin/stream)..."
+echo "[4/4] 本地编译 OpenMP STREAM (/usr/local/bin/stream)..."
 if [[ -f "${BUNDLE_DIR}/sources/STREAM-master.tar.gz" ]] && command -v gcc >/dev/null 2>&1; then
   tmpdir=$(mktemp -d)
   tar -xzf "${BUNDLE_DIR}/sources/STREAM-master.tar.gz" -C "$tmpdir"
@@ -193,36 +212,28 @@ if [[ -f "${BUNDLE_DIR}/sources/STREAM-master.tar.gz" ]] && command -v gcc >/dev
   fi
   rm -rf "$tmpdir"
 fi
-echo "离线包安装完成。"
+echo "离线包与镜像导入完成（全程零外网访问）。"
 EOF
   chmod +x "$OUT_DIR/install_on_gb300.sh"
 }
 
 echo "=========================================================================="
-echo "  GB300 NVL72 离线依赖与镜像下载打包器"
+echo "  GB300 NVL72 离线依赖与容器镜像下载打包器 (Ubuntu 24.04 ARM64 / SBSA)"
 echo "  输出目录: ${OUT_DIR}"
 echo "=========================================================================="
 
 if (( DO_DEBS == 1 )); then
   echo ""
-  echo "[阶段 1] 下载 NVIDIA ARM64 (SBSA) 官方离线安装包..."
+  echo "[阶段 1] 下载 NVIDIA Ubuntu 24.04 ARM64 (SBSA) Keyring 与 DCGM 4.8.0-2 全套离线 deb 包..."
   fetch_url "$URL_CUDA_KEYRING" "${OUT_DIR}/debs/cuda-keyring_1.1-1_all.deb"
-  fetch_url "$URL_HPCB_MD5" "${OUT_DIR}/debs/nvidia-hpc-benchmarks-26.11.md5sum.txt"
-  fetch_url "$URL_HPCB_DEB" "${OUT_DIR}/debs/nvidia-hpc-benchmarks-local-repo-ubuntu2404-26.11_1.0-1_arm64.deb"
-  if (( DRY_RUN == 0 )) && command -v md5sum >/dev/null 2>&1; then
-    expected_md5=$(awk '/ubuntu2404-26\.11.*_arm64\.deb/ {print $1}' "${OUT_DIR}/debs/nvidia-hpc-benchmarks-26.11.md5sum.txt" | head -n1)
-    actual_md5=$(md5sum "${OUT_DIR}/debs/nvidia-hpc-benchmarks-local-repo-ubuntu2404-26.11_1.0-1_arm64.deb" | awk '{print $1}')
-    if [[ -n "$expected_md5" && "$expected_md5" != "$actual_md5" ]]; then
-      echo "错误: HPC-Benchmarks ARM64 deb MD5 校验失败 (预期 $expected_md5, 实际 $actual_md5)" >&2
-      exit 1
-    fi
-    echo "  [MD5 OK] nvidia-hpc-benchmarks-local-repo-ubuntu2404-26.11_1.0-1_arm64.deb ($actual_md5)"
-  fi
+  for deb_name in "${DCGM_ARM64_DEBS[@]}"; do
+    fetch_url "${SBSA_REPO}/${deb_name}" "${OUT_DIR}/debs/dcgm/${deb_name}"
+  done
 fi
 
 if (( DO_SOURCES == 1 )); then
   echo ""
-  echo "[阶段 2] 下载开源基准与诊断源码归档包..."
+  echo "[阶段 2] 下载开源基准与诊断源码归档包 (固定 Release 标签)..."
   for fname in $(printf '%s\n' "${!SOURCE_URLS[@]}" | sort); do
     fetch_url "${SOURCE_URLS[$fname]}" "${OUT_DIR}/sources/${fname}"
   done
@@ -230,7 +241,7 @@ fi
 
 if (( DO_APT == 1 )); then
   echo ""
-  echo "[阶段 3] 缓存 Ubuntu 24.04 (noble) arm64 系统工具 .deb 包..."
+  echo "[阶段 3] 缓存 Ubuntu 24.04 (noble) arm64 宿主机工具 .deb 包..."
   if (( DRY_RUN == 1 )); then
     echo "  -> [DRY-RUN] 将缓存 arm64 APT 包: ${APT_PACKAGES[*]}"
   else
@@ -243,7 +254,7 @@ if (( DO_APT == 1 )); then
         apt-get download "${APT_PACKAGES[@]}" || true
       )
     elif command -v docker >/dev/null 2>&1; then
-      echo "  当前主机为 ${host_arch}，尝试通过 Docker (ubuntu:24.04 linux/arm64) 递归下载 ARM64 deb 依赖..."
+      echo "  当前主机为 ${host_arch}，通过 Docker (ubuntu:24.04 linux/arm64) 递归下载 ARM64 deb 依赖..."
       docker run --rm --platform linux/arm64 -v "${OUT_DIR}/apt_arm64:/out" ubuntu:24.04 bash -c "
         set -e
         export DEBIAN_FRONTEND=noninteractive
@@ -262,6 +273,7 @@ if (( DO_IMAGES == 1 )); then
   echo ""
   echo "[阶段 4] 拉取并导出 NGC linux/arm64 容器镜像..."
   pull_arm64_image "$IMG_HPCB" "${OUT_DIR}/images/hpc-benchmarks_26.11_arm64.tar.gz"
+  pull_arm64_image "$IMG_PYTORCH" "${OUT_DIR}/images/pytorch_26.12-py3_arm64.tar.gz"
   pull_arm64_image "$IMG_DCGM" "${OUT_DIR}/images/dcgm_4.8.0-ubuntu24.04_arm64.tar.gz"
 fi
 

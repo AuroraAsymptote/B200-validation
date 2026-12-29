@@ -87,6 +87,10 @@ DEFAULTS = {
     "ca_file": "",
     "baseline": "",
     "cuda_samples_dir": "",
+    "hpc_image": "",
+    "pytorch_image": "",
+    "dcgm_image": "",
+    "tools_image": "",
 }
 
 
@@ -220,6 +224,9 @@ class Run:
         self.cancel = threading.Event()
         self.env = {k: v for k, v in os.environ.items() if k not in ("REDFISH_USER", "REDFISH_PASS")}
         self.env["LC_ALL"] = "C"
+        self.env["OMPI_ALLOW_RUN_AS_ROOT"] = "1"
+        self.env["OMPI_ALLOW_RUN_AS_ROOT_CONFIRM"] = "1"
+        self.env["DCGM_MPIRUN_ALLOW_RUN_AS_ROOT"] = "1"
 
     @property
     def trays(self):
@@ -308,7 +315,9 @@ class Run:
             result = ("INCOMPLETE", reason or "命令超时或被终止")
         elif rc:
             result = ("ERROR", f"退出码 {rc}，见 {err.name}")
-            if rc in (226, 205) and raw and ("diag" in file or "targeted" in file):
+            if rc == 235 and file == "dcgm.log" and re.search(r"\b\d+\.\d+", raw):
+                result = ck.evaluate(check, raw)
+            elif rc in (226, 205) and raw and ("diag" in file or "targeted" in file):
                 diag = ck.evaluate(check, raw)
                 if diag[0] == "FAIL":
                     result = diag
@@ -423,6 +432,11 @@ class Run:
 
         extra_outputs = []
         try:
+            if self.module in ("00_env", "09_recovery"):
+                from gb300 import inventory_doc
+                inv_md = inventory_doc.build_inventory_dossier(self)
+                if inv_md:
+                    extra_outputs.append(f"清册 {inv_md}")
             from gb300 import excel_report, report_gen
             xlsx_path = excel_report.generate_session_excel(self.session_dir)
             if xlsx_path:
